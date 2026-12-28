@@ -1,23 +1,31 @@
-/kernel/
+# what the builds make: never committed (the kernel's tree, XNU and its dependencies, the UEFI's tree, the images, the package)
+/build/
 /dist/
-# the launcher's own logs when it runs from this directory (a release zip's stay beside it)
-/launcher/*.log
 __pycache__/
 *~
-*.img
-*.bin
-*.efi
-usb-payload.bin
-!fw-gpu/**
-!fw-audio/**
-!fw-bt/**
-!fw-wifi/peach/**
-!fw-wifi/peach_v2/**
-!fw-wifi/combined.bin
-# the built phone-side tool, and the map of each data volume as it was made (tools/hakios-data.py create writes it)
-tools/hakios-pin/hakios-pin
-*.map
-# what the system image summed to, kept between boots (tools/hakios-data.py)
-.hakios-sha256.json
+*.pyc
 
+# Apple's files: an IPSW, what is unpacked from it, an identity made from one
+*.ipsw
+*.im4p
+*.aea
+*.dmg
+*.apfs
+DeviceTree*.bin
+identity.bin
+BuildManifest.plist
+
+# what the builds make of the UEFI and of the kernel's tools: the firmware has the vendor's drivers and the phone's device
+# tree, and is never published (the port's own files under uefi/overlay are in)
+*.fd
+*.img
+*.efi
+*.payload
+*.dtb
+!uefi/overlay/**
+
+# this network's credentials and what belongs to one unit: never
 fw-wifi/network
+fw-modem/rmtfs
+*.map
+.hakios-sha256.json

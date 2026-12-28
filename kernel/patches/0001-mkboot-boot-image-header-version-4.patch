@@ -1,0 +1,24 @@
+diff --git a/arch/arm64/boot/mkboot.py b/arch/arm64/boot/mkboot.py
+index 21dd7a81..482fc383 100755
+--- a/arch/arm64/boot/mkboot.py
++++ b/arch/arm64/boot/mkboot.py
+@@ -56,9 +56,17 @@ def uefi_board(name):
+ 
+ 
+ def boot_image(kernel, header_version):
+-    """An Android boot image, version 0, 1 or 2, of a kernel and the placeholder ramdisk."""
++    """An Android boot image, version 0, 1, 2 or 4, of a kernel (and, to version 2, the placeholder ramdisk)."""
++    if header_version == 4:
++        # Version 4 (system/tools/mkbootimg, write_header_v3_and_above): a header of 1584 bytes that carries no
++        # addresses -- its size, the version, a command line, the signature's size --, the kernel, and the
++        # signature's place: 768 bytes of padding where none is signed, as mkbootimg writes them.
++        def page4(data):
++            return data + b'\0' * (-len(data) % 4096)
++        header = struct.pack('<8sIIII16sI1536sI', b'ANDROID!', len(kernel), 0, 0, 1584, b'\0' * 16, 4, b'', 768)
++        return page4(header) + page4(kernel) + page4(b'\0' * 768)
+     if header_version not in (0, 1, 2):
+-        raise SystemExit(f'mkboot.py: boot image header version {header_version}: only 0, 1 and 2 are made here')
++        raise SystemExit(f'mkboot.py: boot image header version {header_version}: only 0 to 2 and 4 are made here')
+     sha = hashlib.sha1()
+     for part in (kernel, RAMDISK, b''):                   # kernel, ramdisk, second stage
+         sha.update(part)

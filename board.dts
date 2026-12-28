@@ -1,0 +1,69 @@
+/dts-v1/;
+
+// OnePlus 13. Started by tools/boards.py new from phone.dts.
+// Every value here is to be checked against the device before it is relied on (Documentation/porting.md).
+/ {
+	name = "dodge";                         // what the loader puts in /chosen/darwin-board
+	description = "OnePlus 13";
+	soc = "sm8750";
+
+	// Nothing yet: a feature is listed once its driver has been seen to work on this board
+	// (Documentation/porting.md goes through them in the order to try).
+	features = <>;
+
+	// The panel: qcom,mdss_dsi_panel_AA569_P_3_A0019_dsc_cmd ("AA569 P 3 A0019 dsc cmd mode panel")
+	backlight {
+		type = "dcs";
+		panel-mode = "command";
+		min = <1>;                          // as the main kernel's port and the common
+		max = <4094>;                        // kernel's ran the panel (DCS)
+		bytes = <2>;
+		byte-order = "msb-first";
+	};
+
+	// The loader under this phone's UEFI, which tells boards apart by the framebuffer the firmware reports.
+	loader {
+		fb-base = <0xfc800000>;      // what it printed on this phone: "display 1440 x 3168 at fc800000"
+	};
+
+	// The phone's UEFI port (Mu-Silicium for the SM8750, this repository's): where the firmware is loaded and
+	// how big it is -- the memory map its platform package was built with.
+	uefi {
+		fd-base = <0xA7100000>;
+		fd-size = <0x300000>;
+		header-version = <4>;      // the Android boot image header its bootloader takes (as the main kernel's
+		                                // build packed it)
+	};
+
+	// How the tools start this phone: one core until the first boot is seen on it, then all eight (the two
+	// fastest are a second cluster, 0x10000 and 0x10100, which core-shift alone cannot name).
+	boot {
+		fastboot-product = "sun";    // what `fastboot getvar product` answers in its bootloader
+		cpus = <1>;
+		bootargs = "backlight=2";    // the panel's brightness is the kernel's (DCS)
+	};
+
+	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
+	// of its RTC_RW block's registers.
+	rtc {
+		peripheral = <0x061>;
+		name = "the PMK8550's RTC";
+	};
+
+	// The touch controller's wiring as the phone's tree has it, to be checked against the phone. Its node is for Synaptics:
+	// the feature "touch-spi"; when no such controller answers, the others on SPI are tried.
+	// Not in any tree: the engine's clocks and votes.
+	// tools/qupclocks.py gcc-SOC.c WRAPPER 4 prints the first from Linux's clock driver.
+	// touch {
+		// serial-engine = <0x00a90000>;
+		// bus-pins = <48 49 50 51>;
+		// interrupt = <162>;
+		// reset = <161>;
+		// analog-enable = <3>;
+	// };
+
+	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	mic {
+		codec-reset = <101>;
+	};
+};

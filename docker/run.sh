@@ -1,59 +1,50 @@
 #!/bin/bash
-# docker/run.sh: make the build container if it is not there, then leave it running.
+# docker/run.sh [THEOS-DIR] -- make the build container if it is not there, then leave it running.
 #
-#   docker/run.sh [THEOS-DIR]        # default: ~/theos
-#   HAKIOS_CTR=NAME                  the container's name (default hakios-ctr); HAKIOS_IMAGE=TAG the image
+#   docker/run.sh shell          a shell in it, the environment set (docker/env.sh), at /repo
+#   HAKIOS_REBUILD=1 docker/run.sh
+#                                the image made again from docker/Dockerfile as it is now (what did not change is cached) and the
+#                                container anew: after the Dockerfile changed
+#   HAKIOS_NO_THEOS=1 docker/run.sh
+#                                the container without theos: for the UEFI alone (uefi/build.sh), which needs none of it
 #
-# The container mounts:
-#   the tree  (this clone's kernel/ subdirectory, made by apply-kernel-patches.sh) at /work
-#   the clone (the tree's devices/dodge is a symlink to it)                     at its own path
-#   theos    (cctools' ld64 and the iPhoneOS SDK)                               at /theos
-#   a Mu-Silicium tree that kernel/Mu-Silicium is a link to (build.sh's HAKIOS_MU) at its own path, so
-#            that the link resolves inside: the boot image is made there. A container made without it is
-#            made again.
+# The container (hakios-dodge-build, of the image hakios-build:hakios-dodge) mounts this repository at /repo -- its build/ is
+# where the kernel's tree, the UEFI's tree and what the builds make go -- and theos (cctools' ld64 and the iPhoneOS 16.5 SDK)
+# at /theos.
 set -e
 REPO=$(cd "$(dirname "$0")/.." && pwd -P)
-TREE="$REPO/kernel"
-NAME="${HAKIOS_CTR:-hakios-ctr}"
-IMAGE="${HAKIOS_IMAGE:-hakios-build:24.04}"
-THEOS_DIR="${1:-$HOME/theos}"
+NAME="${HAKIOS_CTR:-hakios-dodge-build}"
+IMAGE="${HAKIOS_IMAGE:-hakios-build:hakios-dodge}"
+REBUILD=${HAKIOS_REBUILD:-}
+THEOS_DIR="${1:-${THEOS_DIR:-$HOME/theos}}"
 
-[ -f "$TREE/Makefile" ] || {
-	echo "run.sh: no tree at $TREE -- run ./apply-kernel-patches.sh first" >&2
-	exit 1
-}
-[ -x "$THEOS_DIR/toolchain/linux/iphone/bin/ld" ] || {
-	echo "run.sh: $THEOS_DIR is not theos with its Linux toolchain" >&2
-	echo "  the upstream's docs/getting-started/building.md says how; or pass its path" >&2
-	exit 1
-}
-
-MOUNTS=(-v "$TREE":/work -v "$REPO":"$REPO" -v "$THEOS_DIR":/theos)
-# a Mu-Silicium tree that kernel/Mu-Silicium is a link to (build.sh's HAKIOS_MU: the UEFI's, built elsewhere)
-# is mounted at its own path too, so that the link resolves inside: the boot image is made in here
-MU=""
-[ -L "$TREE/Mu-Silicium" ] && MU=$(cd "$TREE/Mu-Silicium" && pwd -P)
-if [ -n "$MU" ]; then
-	[ -f "$MU/Resources/Scripts/mkbootimg.py" ] || { echo "run.sh: kernel/Mu-Silicium leads to $MU, which is not a Mu-Silicium tree" >&2; exit 1; }
+MOUNTS=(-v "$THEOS_DIR":/theos)
+if [ -z "${HAKIOS_NO_THEOS:-}" ]; then
+	[ -x "$THEOS_DIR/toolchain/linux/iphone/bin/ld" ] || {
+		echo "run.sh: $THEOS_DIR is not theos with its Linux toolchain (BUILDING.md says how it is made)" >&2
+		exit 1
+	}
+	[ -d "$THEOS_DIR/sdks/iPhoneOS16.5.sdk" ] || {
+		echo "run.sh: no iPhoneOS16.5.sdk under $THEOS_DIR/sdks (BUILDING.md)" >&2
+		exit 1
+	}
+else
+	MOUNTS=()
 fi
-# a container made without such a tree in it: made again, with it
-if [ -n "$MU" ] && docker inspect "$NAME" >/dev/null 2>&1; then
-	MOUNTED=$(docker inspect -f '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' "$NAME")
-	[ "${MOUNTED:+x}" = x ] && printf '%s\n' "$MOUNTED" | grep -qxF "$MU" || { echo "== the container $NAME was made without $MU in it: made again"; docker rm -f "$NAME" >/dev/null; }
+if [ "${1:-}" = shell ]; then
+	docker exec -it -u "$(id -u):$(id -g)" "$NAME" bash -lc "source /repo/docker/env.sh; cd /repo; bash"
+	exit
 fi
-[ -z "$MU" ] || MOUNTS+=(-v "$MU":"$MU")
-
+if [ -n "$REBUILD" ]; then
+	docker rm -f "$NAME" >/dev/null 2>&1 || true
+	docker build -t "$IMAGE" --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" "$REPO/docker"
+fi
 docker inspect "$NAME" >/dev/null 2>&1 || {
 	docker image inspect "$IMAGE" >/dev/null 2>&1 || {
 		echo "== building $IMAGE (once)"
 		docker build -t "$IMAGE" --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" "$REPO/docker"
 	}
-	echo "== making the container $NAME"
-	docker run -d --name "$NAME" -w /work -u "$(id -u):$(id -g)" "${MOUNTS[@]}" "$IMAGE"
+	docker run -d --name "$NAME" -v "$REPO":/repo ${MOUNTS[@]+"${MOUNTS[@]}"} "$IMAGE" >/dev/null
+	echo "== the container $NAME started"
 }
-docker start "$NAME" >/dev/null 2>&1 || true
-docker exec -w /work "$NAME" true 2>/dev/null || {
-	echo "run.sh: the container is there but not usable" >&2
-	exit 1
-}
-echo "== the container is up"
+[ "$(docker inspect -f '{{.State.Running}}' "$NAME")" = true ] || docker start "$NAME" >/dev/null

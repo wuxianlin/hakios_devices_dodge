@@ -1,14 +1,18 @@
 #!/bin/bash
-# Save our changes to the Mu-Silicium tree (../../../Mu-Silicium) back into this directory:
-# mu-silicium.patch and mu-basecore.patch for the files upstream has, files/ for the new ones.
+# uefi/export.sh [TREE] -- the changes made to a tree of Mu-Silicium saved back into this directory, as uefi/apply.sh lays
+# them on: the tree's commit as uefi/BASE; its changes to the files upstream has as uefi/patches/0001-mu-silicium.patch
+# (binary files with them), and Mu_Basecore's as 0002-mu-basecore.patch; the port's own files (XnuLoader) as uefi/overlay/.
+#   TREE   the tree with the changes (default: build/Mu-Silicium)
 set -e
-cd "$(dirname "$(readlink -f "$0")")"
-MU=../../../Mu-Silicium
-git -C $MU rev-parse HEAD > BASE
-git -C $MU diff > mu-silicium.patch
-git -C $MU/Mu_Basecore diff > mu-basecore.patch
-rm -rf files
-mkdir -p files/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib
-cp $MU/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.[ch] files/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/
-find files -name __pycache__ -prune -exec rm -rf {} +
-echo "uefi/export.sh: base $(cut -c1-12 BASE), $(wc -l < mu-silicium.patch) + $(wc -l < mu-basecore.patch) patch lines"
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+MU=${1:-$HERE/../build/Mu-Silicium}
+git -C "$MU" rev-parse HEAD > "$HERE/BASE"
+git -C "$MU" diff --binary --ignore-submodules=all > "$HERE/patches/0001-mu-silicium.patch"
+git -C "$MU/Mu_Basecore" diff --binary > "$HERE/patches/0002-mu-basecore.patch"
+git -C "$MU" ls-tree -r HEAD | awk '$2 == "commit" && $4 != "Binaries" { print $1, $2, $3 "\t" $4 }' > "$HERE/SUBMODULES"
+rm -rf "$HERE/overlay"
+for f in $(git -C "$MU" ls-files --others --exclude-standard | grep -v __pycache__); do
+	mkdir -p "$HERE/overlay/$(dirname "$f")"
+	cp "$MU/$f" "$HERE/overlay/$f"
+done
+echo "uefi/export.sh: base $(cut -c1-12 "$HERE/BASE"), $(wc -l < "$HERE/patches/0001-mu-silicium.patch") + $(wc -l < "$HERE/patches/0002-mu-basecore.patch") patch lines, $(find "$HERE/overlay" -type f | wc -l) files of its own"

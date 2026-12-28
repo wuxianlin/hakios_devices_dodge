@@ -83,8 +83,10 @@ for f in $image $tmel $phy $aux $qdss $bdf regdb.bin; do
 done
 adb shell "su -c 'rm -rf /data/local/tmp/wfw'"
 echo "   fw-wifi/$variant: $(ls "fw-wifi/$variant" | tr '\n' ' ')"
-# both sets into the one staged image, and the loader's table in the tree held to them
-python3 tools/compose_combined.py ${TREE:-}
+# both sets into the one staged image, and the loader's table in the tree held to them: tools/compose_combined.py, the way
+# the port on main brings the radio up (in its loader).  On this branch the radio's bring-up is not ported yet: the sets are
+# refreshed, and nothing composed
+[ -f tools/compose_combined.py ] && python3 tools/compose_combined.py ${TREE:-} || echo "   (not composed: the radio's bring-up is not ported to this branch yet)"
 
 echo "== the Bluetooth firmware (/vendor/bt_firmware/image)"
 rm -rf fw-bt && mkdir -p fw-bt
@@ -109,3 +111,4 @@ ls -la fw-video | tail -1
 echo
 echo "next: nothing, when the loader's table checked (above); else the refreshed files are other firmware than"
 echo "      the table was made of: python3 tools/compose_combined.py --header says the table afresh, for patches/"
+echo "      (the port on main; here the files are refreshed for the images of a boot, and nothing is composed)"

@@ -1,0 +1,5 @@
+160000 commit b8d46c71610318e36a661819e1e3c0b8bdda413a	Common/Mu
+160000 commit b70b4b7bb02c43bf9db2172dfb3ed0457e2361d6	Common/Mu_OEM_Sample
+160000 commit cfb93724a06ff86ff5ba971413368a7809ee42a5	Mu_Basecore
+160000 commit 2d465ad77c25de908f0ec7bdfcb57f865b61233c	Silicium-ACPI
+160000 commit 67b5686b4419b4cb8caa502711c41815f5279751	Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl
