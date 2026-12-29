@@ -1,0 +1,101 @@
+diff --git a/Documentation/features.md b/Documentation/features.md
+index b6e552df..ffeebf73 100644
+--- a/Documentation/features.md
++++ b/Documentation/features.md
+@@ -14,7 +14,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
+ | `cpufreq-epss` | `cpufreq { }` | nothing | `cpufreq=1` |
+ | `ddr-rpmh` | `rpmh { }` | nothing | `ddr=1 looks; ddr=2 with cpufreq=1 votes` |
+ | `battery-uefi` | nothing | nothing | `battery=1` |
+-| `buttons-pmic` | `spmi { }` | `buttons { }`: `pon`, `volume-up` | `buttons=1` |
++| `buttons-pmic` | `spmi { }` | `buttons { }`: `pon`, `volume-up`, and `swap;` where the phone has volume up on the block's RESIN_N and volume down on the GPIO | `buttons=1` |
+ | `adsp` | `rpmh { }`; `ipc { }` | `adsp { }`: `firmware`, `memory`, `memory-size` | `adsp=1` |
+ | `touch-goodix` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `analog-enable`, `vendor-pins`, `coordinates` | `touchscreen=1` |
+ | `touch-ft3658u` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `analog-supply` | `touchscreen=1` |
+diff --git a/arch/arm64/boot/dts/_template/board.dts b/arch/arm64/boot/dts/_template/board.dts
+index 11b65fb3..3877a83d 100644
+--- a/arch/arm64/boot/dts/_template/board.dts
++++ b/arch/arm64/boot/dts/_template/board.dts
+@@ -60,6 +60,8 @@
+ 		// volume-up = <0x18d>;         // the GPIO of gpio_keys' volume-up: GPIO n of pinctrl@8800 is 0x88 + n - 1,
+ 		//                              // on the slave its PMIC is (qcom,pm8350@1: 1)
+ 		// volume-up-name = "GPIO6 of the PM8350";
++	// swap;                        // the phone's keys are the other way round: volume up on RESIN_N, the GPIO volume down
++	//                              // (the OnePlus 13, whose gpio-keys node has the GPIO as volume-down)
+ 	// };
+ 
+ 	// The PMIC's real-time clock: a count of seconds that runs on while the phone is off, read once at boot
+diff --git a/drivers/board/board.h b/drivers/board/board.h
+index 89bb37bf..bc3deb10 100644
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -244,6 +244,8 @@ struct darwin_board {
+ 	struct {
+ 		uint16_t pon;                   /* the power-on block: power, and volume down on its RESIN_N */
+ 		uint16_t volume_up;             /* the GPIO volume up pulls low */
++		bool swap;                      /* the phone's keys are the other way round: volume up on RESIN_N, the GPIO volume
++		                                 * down (the OnePlus 13); the two records are exchanged */
+ 		const char *pon_name, *volume_up_name;  /* for the log: "GPIO6 of the PM8350" */
+ 	} buttons;
+ 
+diff --git a/drivers/input/buttons.c b/drivers/input/buttons.c
+index 4f4b57a8..8c7484da 100644
+--- a/drivers/input/buttons.c
++++ b/drivers/input/buttons.c
+@@ -9,6 +9,9 @@
+  *   power        KPDPWR_N of the power-on block ("PON") of the PMK8350
+  *   volume down  RESIN_N of the same block
+  *   volume up    a PMIC GPIO (GPIO6 of a PM7325 or a PM8350 on the first phones), pulled up; the key pulls it low
++ * and where a phone has the two the other way round -- the OnePlus 13: volume up on RESIN_N, volume down on the
++ * GPIO, as its tree's gpio-keys node says -- the board file's buttons { } says swap;, and the two records are
++ * exchanged; the inputs are read the same either way.
+  * Both chips sit on the SPMI bus (slaves 0 and 1), and the way to that bus is the SoC's "PMIC
+  * arbiter": it owns the bus and gives each of the systems on the chip (this one, the modem, the
+  * always-on processor, TrustZone...) a set of registers per PMIC peripheral -- a "channel" -- to
+@@ -624,6 +627,14 @@ darwin_buttons_init(void)
+ 	if (board->buttons.volume_up_name != NULL) {
+ 		pin.name = board->buttons.volume_up_name;
+ 	}
++	if (board->buttons.swap) {
++		/* this phone's keys are the other way round: RESIN_N is volume up, the GPIO volume down */
++		volume_up.record = DARWIN_BUTTON_VOLUME_DOWN;
++		volume_up.name = "volume down";
++		volume_down.record = DARWIN_BUTTON_VOLUME_UP;
++		volume_down.name = "volume up";
++		printf("buttons: this phone's keys are the other way round (swap;): RESIN_N is volume up, the GPIO volume down\n");
++	}
+ 	PE_parse_boot_argn("buttons_steps", &steps, sizeof(steps));
+ 	if (steps == 0) {
+ 		return;
+diff --git a/tools/boards.py b/tools/boards.py
+index 8d886878..83e06098 100755
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -162,7 +162,8 @@ BOARD_SCHEMA = {
+     'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
+     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
+                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
+-    'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
++    'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False),
++                'swap': (bool, False)},
+     'rtc': {'peripheral': (int, True), 'name': (str, False)},
+     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
+              'charge_counter_divisor': (int, False)},
+@@ -1127,7 +1128,8 @@ def table_text(socs, boards):
+         keys = board.get('buttons')
+         if keys:
+             names = ''.join(f', .{key} = {c_string(keys[key])}' for key in ('pon_name', 'volume_up_name') if key in keys)
+-            out.append(f'\t\t.buttons = {{ .pon = {keys["pon"]:#05x}, .volume_up = {keys["volume_up"]:#05x}{names} }},')
++            out.append(f'\t\t.buttons = {{ .pon = {keys["pon"]:#05x}, .volume_up = {keys["volume_up"]:#05x}{names}'
++                       f'{", .swap = true" if keys.get("swap") else ""} }},')
+         clock = board.get('rtc')
+         if clock:
+             name = f', .name = {c_string(clock["name"])}' if 'name' in clock else ''
+@@ -1662,7 +1664,7 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
+     if 'pon' in keys and 'volume_up' in keys:
+         section(('The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the',
+                  "peripheral's registers."), 'buttons',
+-                [(key, keys[key]) for key in ('pon', 'pon_name', 'volume_up', 'volume_up_name') if key in keys])
++                [(key, keys[key]) for key in ('pon', 'pon_name', 'volume_up', 'volume_up_name', 'swap') if key in keys])
+     clock = board.get('rtc', {})
+     if 'peripheral' in clock:
+         section(("The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte",

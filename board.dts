@@ -10,7 +10,7 @@
 	// A feature is listed once its driver has been seen to work on this board
 	// (Documentation/porting.md goes through them in the order to try); each is started only with its
 	// boot argument, most with a level that only looks.
-	features = "touch-synaptics", "display-scan";
+	features = "touch-synaptics", "display-scan", "buttons-pmic";
 
 	// The panel: qcom,mdss_dsi_panel_AA569_P_3_A0019_dsc_cmd ("AA569 P 3 A0019 dsc cmd mode panel")
 	backlight {
@@ -41,6 +41,20 @@
 		coordinates = <1440 3168>;       // the panel, should the controller not say its own maxima
 	};
 
+	// The keys, for the feature "buttons-pmic": none of the three is a pin of the SoC. The side button and one volume key
+	// are inputs of the PMK8550's power-on block, the other volume key a GPIO of the PM8550VS; the driver only reads them
+	// (drivers/input/buttons.c). A peripheral is SPMI slave << 8 | the high byte of its registers.
+	buttons {
+		pon = <0x013>;               // pon_hlos@1300 of the PMK8550 (slave 0): the side button on KPDPWR_N, and this phone's
+		                              // volume UP on RESIN_N (the node's resin has linux,code 0x73). Not pon_pbs@800, the
+		                              // block over the reset's own (subtype 0x8), with no keys to read
+		pon-name = "the PMK8550's power-on block";
+		volume-up = <0x18d>;         // the GPIO of gpio-keys' volume-DOWN key: GPIO6 of the PM8550VS (slave 1), 0x88 + 6 - 1
+		volume-up-name = "GPIO6 of the PM8550VS";
+		swap;                        // the block's RESIN_N is volume up and the GPIO volume down: the other way round from
+		                              // the driver's first phones (it reads RESIN_N as volume down, the GPIO as volume up)
+	};
+
 	// The loader under this phone's UEFI, which tells boards apart by the framebuffer the firmware reports.
 	loader {
 		fb-base = <0xfc800000>;      // what it printed on this phone: "display 1440 x 3168 at fc800000"
@@ -61,10 +75,11 @@
 	boot {
 		fastboot-product = "sun";    // what `fastboot getvar product` answers in its bootloader
 		cpus = <8>;
-		bootargs = "backlight=2", "launchd_unsecure_cache=1", "touchscreen=1", "synaptics_v1=1",
-			"bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched
+		bootargs = "backlight=2", "launchd_unsecure_cache=1", "touchscreen=1", "synaptics_v1=1", "buttons=1",
+			"bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
 		                 // (touchscreen=1); the touch controller speaks TouchComm version 1 as the
-		                 // S3910 frames it (the third patch of kernel/series); iOS's launchd takes
+		                 // S3910 frames it (the third patch of kernel/series); the keys are read and
+		                 // posted (buttons=1); iOS's launchd takes
 		                 // its jobs from the cache the system image carries without the .sig and AMFI
 		                 // (its boot task launchd_cache_loader: without the argument it aborts, "Unable
 		                 // to find AMFI", and launchd panics); and the kernel starts on the last prime

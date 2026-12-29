@@ -175,7 +175,8 @@ Sessions of that kind longer than about five minutes have reset the phone (READM
 
 What the log says when all is well, in its order: `board: dodge (OnePlus 13, sm8750): display-scan touch-synaptics`,
 `backlight: dcs: DSI controller at 0xae94000: version 2.9 (0x20090000), ctrl 0x1f5 (on, command)`, `backlight: dcs: the panel's
-brightness is ours: 1 to 4094, 2 bytes MSB first, command mode`, `synaptics: regulator ldob4 at 0x40800: 1800 mV`, `synaptics: identify: TouchComm version byte 0x1, mode 1 (application), part "S3910PA0B0-15.2."`,
+brightness is ours: 1 to 4094, 2 bytes MSB first, command mode`, `buttons: step 5: watching power volume-up volume-down, every
+16 ms: power is the side button`, `synaptics: regulator ldob4 at 0x40800: 1800 mV`, `synaptics: identify: TouchComm version byte 0x1, mode 1 (application), part "S3910PA0B0-15.2."`,
 `synaptics: touchscreen ready, 14399x31679, ten contacts; polling IRQ gpio162 at 125 Hz`, `=== init: process 1, started as
 /darwin/sbin/init ===`, `=== 35 checks, 0 failed ===`, `$ exec /sbin/launchd.darwin`, `Darwin Bootstrapper Version 7.0.0` (iOS 27.2's launchd), the boot tasks,
 `Returned from calling the FIPS_POST function in the corecrypto.dylib: result = true`, `(boot) <Notice>: Early boot complete.
