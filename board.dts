@@ -10,7 +10,7 @@
 	// A feature is listed once its driver has been seen to work on this board
 	// (Documentation/porting.md goes through them in the order to try); each is started only with its
 	// boot argument, most with a level that only looks.
-	features = "touch-synaptics", "display-scan", "buttons-pmic";
+	features = "touch-synaptics", "display-scan", "buttons-pmic", "bluetooth-wcn-uart";
 
 	// The panel: qcom,mdss_dsi_panel_AA569_P_3_A0019_dsc_cmd ("AA569 P 3 A0019 dsc cmd mode panel")
 	backlight {
@@ -55,6 +55,34 @@
 		                              // the driver's first phones (it reads RESIN_N as volume down, the GPIO as volume up)
 	};
 
+	// Bluetooth: the WCN's controller on a UART of the SoC (SE14, H4), powered, identified and given its firmware by the
+	// kernel (drivers/bluetooth/bt_uart.c, the feature "bluetooth-wcn-uart"). The values are the phone's tree's: the UART
+	// (hsuart0: qupv3_2_geni_se@8c0000/qup_uart@898000, its pins gpio24 to gpio27), the clocks and the votes, BT_EN on the
+	// PM8550VE, the supplies by their names in RPMh's command database. bt=-1 looks, bt=1 powers and identifies, bt=2 then
+	// sends the firmware and hands the controller to Darwin.
+	bluetooth {
+		serial-engine = <0x00898000>; // qupv3_2_geni_se's qup_uart (hsuart0: SE14), its registers
+		wrapper = <0x008c0000>;
+		clocks = <0x23298 0x2329c 0x1e76c>; // GCC: m_ahb, s_ahb, the engine's own
+		clock-source = <0x1e77c>;     // GCC: the engine's clock's command register (CMD_RCGR)
+		vote-register = <0x52010>;    // GCC: the application processor's votes
+		votes = <3 0 2 1 10>;         // core_2x, core, m_ahb, s_ahb, the engine's own
+		uart-pins = <24 25 26 27>;    // CTS, RTS, TX, RX
+		uart-function = <1>;
+		enable-ppid = <0x58a>;        // BT_EN: GPIO3 of the PM8550VE (slave 5), qcom,bt-en-gpio
+		sw-ctrl = <18>;               // qcom,sw-ctrl-gpio
+		supplies = "smpd4", "smpf5", "smpg3", "smpi7", "ldof2", "ldof3";
+		supply-mv = <876 876 1860 1312 1200 1800>;
+		rf-clock = "rfclka1";
+		sleep-clock-ppid = <0x0ba>;   // the chip's 32 kHz sleep clock, out of PMK8550 GPIO3 (slave 0, registers 0xb00): made an
+		                              // output before any supply, as Android's device tree has it by a hog (alt_sleep_clk) and
+		                              // the boot loader undoes before this kernel
+		rampatch = "hmtbtfw20.tlv";   // fw-bt/, from the phone's own vendor/bt_firmware: the patch to its ROM
+		nvm = "hmtnv20.bin";          // ... and its configuration, sent after the patch
+		nvm-bytes = <9477>;           // its ROM has no budget for that file's last 115 bytes (its last two tags) and refuses the
+		                              // last piece (cresp 0x06): it takes the first 9477, 39 segments whole (the sixth patch)
+	};
+
 	// The loader under this phone's UEFI, which tells boards apart by the framebuffer the firmware reports.
 	loader {
 		fb-base = <0xfc800000>;      // what it printed on this phone: "display 1440 x 3168 at fc800000"
@@ -75,11 +103,14 @@
 	boot {
 		fastboot-product = "sun";    // what `fastboot getvar product` answers in its bootloader
 		cpus = <8>;
-		bootargs = "backlight=2", "launchd_unsecure_cache=1", "touchscreen=1", "synaptics_v1=1", "buttons=1",
-			"bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
+		bootargs = "backlight=2", "launchd_unsecure_cache=1", "touchscreen=1", "synaptics_v1=1", "buttons=1", "bt=2",
+			"bt_retry=2", "bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
 		                 // (touchscreen=1); the touch controller speaks TouchComm version 1 as the
 		                 // S3910 frames it (the third patch of kernel/series); the keys are read and
-		                 // posted (buttons=1); iOS's launchd takes
+		                 // posted (buttons=1); Bluetooth's controller is powered, identified, given its
+		                 // firmware and handed to Darwin (bt=2), and started again twice when it says
+		                 // nothing at its first power-up (bt_retry=2: a property of that power-up on
+		                 // this chip, one boot in three); iOS's launchd takes
 		                 // its jobs from the cache the system image carries without the .sig and AMFI
 		                 // (its boot task launchd_cache_loader: without the argument it aborts, "Unable
 		                 // to find AMFI", and launchd panics); and the kernel starts on the last prime

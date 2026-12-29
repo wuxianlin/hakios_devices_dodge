@@ -4,3 +4,4 @@
 0003-touch-synaptics-the-s3910s-wiring-and-protocol.patch
 0004-display-the-display-clock-controllers-registers-mapped-whole.patch
 0005-buttons-the-keys-the-other-way-round.patch
+0006-bluetooth-the-wcn7850-on-the-uart-packing-sleep-clock-retries-and-the-state.patch

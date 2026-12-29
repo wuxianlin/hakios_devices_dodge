@@ -128,6 +128,9 @@ HAKIOS_IOS=DIR docker/run.sh     # the container with an IPSW unpacked elsewhere
 docker/build.sh image            # every step; `docker/build.sh image small system`: some of them
 ```
 
+The small image carries the phone's firmware as `/fw` (`docker/build.sh image fw small` once the firmware is there: `fw-bt/`
+by default, `FW=` names the directories), which the Bluetooth driver reads its controller's patch and configuration from.
+
 Under `IOS` (`build/ios27`; some 35 GB of an unpacked IPSW and what is made of it): `dyld-strip/`, the dyld shared cache
 through `pacstrip` -- arm64e code made runnable on cores without pointer authentication --, with corecrypto's FIPS value put
 right (`darwin/tools/fips26.py`: the iPhone's pair of 27.2, read off this phone's first boot); `obj/`, the libraries the
@@ -183,6 +186,11 @@ brightness is ours: 1 to 4094, 2 bytes MSB first, command mode`, `buttons: step 
 Continuing system boot.`, `exec: SpringBoard gets DYLD_INSERT_LIBRARIES=...`, `exec: backboardd gets ...`, `darwin-brightness: backboardd: BrightnessSystemClient:
 setProperty:forKey: ours`, `MiniIOMobileFramebuffer: opened by backboardd`, `MiniIOMobileFramebuffer: panel scan: a refresh every 16556 us,
 read out in 6864 us`, then its frames: `fps: ... 60.0 a second while moving` -- the lock screen,
-drawn on the processor (no GPU driver on this branch yet).  `launchd_unsecure_cache=1` (in `boot { }` of `board.dts`) is
+drawn on the processor (no GPU driver on this branch yet); and Bluetooth, whose driver says `bt-uart: the sleep clock's pin made an
+output as Android has it ... MODE_CTL 0x1`, `nothing from the controller at its first power-up; it is started again (1 of 2)`,
+`retry 1: BT_EN low for 150 ms, the supplies left on`, `answered`, `product id 0x210c19 ... ROM version 0x6d58`,
+`/fw/hmtbtfw20.tlv taken`, `/fw/hmtnv20.bin taken`, `identification complete; the firmware taken`, and the user space's `darwin:
+BlueTool: "boot": the kernel's controller is Darwin's: done (kern.darwin.bt_state 2)`, `bt: com.apple.uart.sk.bluetooth connected
+by bluetoothd` (the driver's lines are in the log's "kept lines" part: `keep_words=bt-uart,bt:` in `BENCH_CMDLINE` has them all).  `launchd_unsecure_cache=1` (in `boot { }` of `board.dts`) is
 what lets launchd take the jobs of the system image without Apple's signature and AMFI: without it its boot task
 `launchd_cache_loader` aborts ("Unable to find AMFI") and launchd panics.
