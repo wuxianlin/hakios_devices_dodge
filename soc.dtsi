@@ -101,6 +101,9 @@
 		ufs-irq = <0x109>;              // optional: the UFS host controller's GIC SPI interrupt number (for IRQ completion)
 		cores = <8>;                    // the cpu@ nodes
 		core-shift = <8>;               // where the core's number is in its reg: 8 for 0x000, 0x100 ..., 0 for 0, 1 ...
+		core-mpidrs = <0x0 0x100 0x200 0x300 0x400 0x500 0x10000 0x10100>; // the reg of each cpu@ node, by number: the two
+		                                // fastest are a second cluster (cpu@10000 and cpu@10100 in the phone's tree), which
+		                                // core-shift alone cannot name -- with six cores the loader named them 0x600, 0x700
 		small-cores = <0x3f>;           // optional: a bit for each core of the lowest capacity-dmips-mhz
 	};
 };

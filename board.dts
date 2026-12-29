@@ -35,11 +35,11 @@
 		                                // build packed it)
 	};
 
-	// How the tools start this phone: one core until the first boot is seen on it, then all eight (the two
-	// fastest are a second cluster, 0x10000 and 0x10100, which core-shift alone cannot name).
+	// How the tools start this phone: all eight cores (the two fastest are a second cluster, 0x10000 and 0x10100, which
+	// core-mpidrs of soc.dtsi names; one core is had with `--boot-arg cpus=1`).
 	boot {
 		fastboot-product = "sun";    // what `fastboot getvar product` answers in its bootloader
-		cpus = <1>;
+		cpus = <8>;
 		bootargs = "backlight=2";    // the panel's brightness is the kernel's (DCS)
 	};
 

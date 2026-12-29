@@ -97,7 +97,8 @@ debugging or in its bootloader):
 ./bench state                    # where the phone is
 ./bench enter                    # the loader started with fastboot boot: the UEFI, then the loader on USB
 ./bench log                      # what the loader said: display W x H at ADDRESS, platform dodge
-BENCH_DEFCONFIG=phone_first BENCH_RAMDISK=none BENCH_SECS=45 ./bench run    # the kernel, one core, nothing of the phone on
+BENCH_DEFCONFIG=phone_first BENCH_RAMDISK=none BENCH_SECS=45 ./bench run    # the kernel, every core boot { } gives it (eight), nothing of the phone on
+BENCH_CMDLINE=cpus=1 BENCH_DEFCONFIG=phone_first BENCH_RAMDISK=none ./bench run    # the same on one core
 ./bench screenshot               # the panel as the kernel left it
 ./bench reboot                   # back in Android
 ```
@@ -108,6 +109,7 @@ before each run but the first).  The boot image is made for the header version 4
 (`uefi { }` of `board.dts`, `header-version`; the patch of `kernel/series`).
 
 What the first run's log says when all is well, in its order: `Darwin Kernel Version 12377.121.6`; `gic: v3, distributor …`;
-`GenericARMPE: all N processors are running`; `MiniIOMobileFramebuffer: display … on a panel of 1440x3168`; then, with no
+the loader's `cores for the kernel, in the order it takes them: 0 100 200 300 400 500 10000 10100` (the two prime cores
+last: a second cluster, `core-mpidrs` of `soc.dtsi`); `GenericARMPE: all 8 processors are running`; `MiniIOMobileFramebuffer: display … on a panel of 1440x3168`; then, with no
 system image sent, `Waiting on … IOMedia … Apple_HFS` until the run's time is up, and `kernel: started; no panic; back in the
 loader` from `./bench`. The kernel's drivers say what they find on the screen (the console), which `./bench screenshot` shows.

@@ -20,7 +20,7 @@ taken by making the patches anew.
 | Where | What |
 | --- | --- |
 | `board.dts`, `soc.dtsi` | The device package: what the phone has and where, in the form the kernel repository's tools read (`arch/arm64/boot/dts/_template/` of a checkout says every key). Made by `tools/boards.py new` from the phone's own device tree (2026-12-29), with what no device tree has taken from the port on `main`: the display's clock offsets, the I/O window, the framebuffer's address, the UEFI's |
-| `kernel/` | HakiOS's kernel repository as the phone needs it: `BASE` (its branch `darwin`, pinned); `series` and `patches/` -- one patch so far: the boot image's header version 4, which this phone's bootloader takes and upstream's `mkboot.py` did not make; `overlay/` -- the port's own files over the tree, empty so far |
+| `kernel/` | HakiOS's kernel repository as the phone needs it: `BASE` (its branch `darwin`, pinned); `series` and `patches/` -- two patches: the boot image's header version 4, which this phone's bootloader takes and upstream's `mkboot.py` did not make; and each core's MPIDR by number, for the two prime cores (a second cluster that `core-shift` alone cannot name) -- in the loader, its tools and the board's text; `overlay/` -- the port's own files over the tree, empty so far |
 | `uefi/` | Mu-Silicium for the phone at its pinned revision: the port's own files (`overlay/`: XnuLoader, the stage that starts the loader), the patches by what they change, and `apply.sh`, `build.sh`, `export.sh`. Upstream carries the dodge platform package itself |
 | `docker/` | The build container and `docker/build.sh`, the entry to every build step (the kit of the U880's port, [hakios-u880](https://github.com/wuxianlin/hakios-u880)) |
 | `build.sh` | Everything in one go here, as the CI does it: the kernel, the loader, the UEFI |
@@ -42,9 +42,9 @@ What a build of this branch does on the phone (PJZ110, Android 16; seen 2026-12-
 | Area | | State |
 | --- | :-: | --- |
 | Boot | ✓ | `fastboot boot boot.img`: the phone's UEFI, then the loader on USB (`./bench enter`: seven seconds in all; its log `display 1440 x 3168 at fc800000`, `platform dodge`), and the kernel from USB |
-| The kernel | ✓ | `Darwin Kernel Version 12377.121.6`, from the `darwin` branch at its pin: one core, and six -- the five others started through PSCI (`psci CPU_ON cpu 1..5`, `all 6 processors are running`); back in the loader when the run's time is up, no panic |
+| The kernel | ✓ | `Darwin Kernel Version 12377.121.6`, from the `darwin` branch at its pin: one core, and all eight -- the others started through PSCI (`psci CPU_ON cpu 1..7`, `GenericARMPE: all 8 processors are running (RRRRRRRR)`); back in the loader when the run's time is up, no panic |
 | Display | ✓ | The UEFI's framebuffer is the panel: the kernel's console on 1440 x 3168 (`MiniIOMobileFramebuffer: display 828x1792 on a panel of 1440x3168`) |
-| The two prime cores | ! | A second cluster (MPIDR 0x10000 and 0x10100) that the board file's `core-shift` alone cannot name: not started |
+| The two prime cores | ✓ | A second cluster (MPIDR 0x10000 and 0x10100: `cpu@10000`, `cpu@10100` of the phone's tree) that `core-shift` alone cannot name: `core-mpidrs` in `soc.dtsi` names them, the loader takes the cores by number (`cores for the kernel, in the order it takes them: 0 100 200 300 400 500 10000 10100`) and the kernel starts them (`psci CPU_ON cpu 6 (MPIDR 0x10000)`, `GenericARMCPU: cpu 7 (phys id 0x10100) registered`). The kernel starts on one too (`bootcpu=6`: `the kernel will run on core 10000 (this is core 0)`, `cpu 0 (phys id 0x10000) registered`, then the others by their distance: `10000 10100 500 400 300 200 100` -- the core the loader keeps is not the kernel's). The second patch of `kernel/series`, with a host test of its own (`workbench/uefi_fdt_test`, `qcom_fdt_two_clusters`) |
 | Everything else | -- | No feature listed yet: brightness, touch, the keys, Wi-Fi, Bluetooth, the audio DSP, the GPU, the cameras, and Darwin's own images (iOS 27.2) come after, each its own commit |
 
 "Seen on a phone" is said only of what was: each row's words are in the run's log.

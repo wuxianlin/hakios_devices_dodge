@@ -1,2 +1,3 @@
 # The changes to the upstream repository's own files, in their order (kernel/apply.sh): each one a feature of the port, and only what had to change in a file the repository has.  The port's own files are kernel/overlay/, laid over the tree as they are.
 0001-mkboot-boot-image-header-version-4.patch
+0002-loader-core-mpidrs.patch
