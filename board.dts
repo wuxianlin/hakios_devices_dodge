@@ -40,7 +40,11 @@
 	boot {
 		fastboot-product = "sun";    // what `fastboot getvar product` answers in its bootloader
 		cpus = <8>;
-		bootargs = "backlight=2";    // the panel's brightness is the kernel's (DCS)
+		bootargs = "backlight=2", "launchd_unsecure_cache=1";    // the panel's brightness is the kernel's (DCS); and iOS's launchd
+		                                                             // takes its jobs from the cache the system image carries
+		                                                             // without the .sig and AMFI (its boot task launchd_cache_loader:
+		                                                             // without the argument it aborts, "Unable to find AMFI", and
+		                                                             // launchd panics)
 	};
 
 	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte

@@ -1,7 +1,8 @@
 # Building
 
-On Linux (or WSL 2), with Docker; about 10 GB of disk for the kernel's tree and its dependencies, and 5 GB more for the
-UEFI's. Nothing here writes to the phone -- that is `./bench`'s alone, and it writes nothing either: everything runs from RAM.
+On Linux (or WSL 2), with Docker; about 10 GB of disk for the kernel's tree and its dependencies, 5 GB more for the
+UEFI's, and 35 GB more for iOS's images (an IPSW of Apple's unpacked, and what is made of it: section 7). Nothing here
+writes to the phone -- that is `./bench`'s alone, and it writes nothing either: everything runs from RAM.
 
 ## 1. The build environment
 
@@ -38,7 +39,8 @@ into `build/xnu-12377-darwin` beside the tree, is taken from a git repository to
 ./build.sh
 ```
 
-The steps below in their order: the kernel, the loader, the UEFI, and the UEFI's three files where `./bench` looks for them.
+The steps below in their order: the kernel, the loader, the UEFI, the UEFI's three files where `./bench` looks for them,
+and -- where an IPSW of Apple's is there (`build/ipsw/`, or `HAKIOS_IOS=`) -- the images of iOS (section 7).
 The CI ([.github/workflows/build.yml](.github/workflows/build.yml)) runs the same steps on a bare runner, with theos made
 as above. The kernel takes five minutes from nothing where Apple's release is at hand (its dependencies, cached by a build
 before, are not fetched again); the UEFI's tree, with its submodules, is 3 GB from GitHub and its build some minutes more.
@@ -113,3 +115,51 @@ the loader's `cores for the kernel, in the order it takes them: 0 100 200 300 40
 last: a second cluster, `core-mpidrs` of `soc.dtsi`); `GenericARMPE: all 8 processors are running`; `MiniIOMobileFramebuffer: display … on a panel of 1440x3168`; then, with no
 system image sent, `Waiting on … IOMedia … Apple_HFS` until the run's time is up, and `kernel: started; no panic; back in the
 loader` from `./bench`. The kernel's drivers say what they find on the screen (the console), which `./bench screenshot` shows.
+
+## 7. iOS 27.2: the images of Darwin, and its start
+
+What a boot of iOS is made of is in the kernel repository's own tools (`darwin/tools/`, `darwin/userland/`; its
+`Documentation/darwin26-boot.md` has the order and what each step is for).  `tools/ios-build.sh` runs them in the
+container (`docker/build.sh image`), in the order of its steps `unpack loader libraries fw small system`:
+
+```sh
+HAKIOS_IOS=DIR docker/run.sh     # the container with an IPSW unpacked elsewhere on this machine mounted as build/ios27 (DIR:
+                                 # what darwin/tools/unpack.sh leaves); or the IPSW itself under build/ipsw/, which `unpack` takes
+docker/build.sh image            # every step; `docker/build.sh image small system`: some of them
+```
+
+Under `IOS` (`build/ios27`; some 35 GB of an unpacked IPSW and what is made of it): `dyld-strip/`, the dyld shared cache
+through `pacstrip` -- arm64e code made runnable on cores without pointer authentication --, with corecrypto's FIPS value put
+right (`darwin/tools/fips26.py`: the iPhone's pair of 27.2, read off this phone's first boot); `obj/`, the libraries the
+kernel inserts into a few of Darwin's processes (`darwin/userland/inj26.sh`); `root26-darwin.apfs`, the small image,
+`/darwin` of the boot: init, stage0, those libraries (`darwin/userland/root26-darwin.sh`); `jobs26`, the launchd jobs; and
+`system.apfs`, the root file system: the files of the IPSW as `darwin/tools/mkimage26.py --prune` keeps them, with
+`RAM_APPS=0` (the user apps that merely take space left out too: one download carries 4 GiB - 1) -- 4.2 GB.
+
+The loader is built here once more with the identity of the IPSW's own device tree (`IOS/DeviceTree.bin`: an iPhone12,1,
+for 27.2's 24B119), which Darwin 27.2 needs ([the kernel repository's `images.md`](https://github.com/oosexgang/hakios-xnu-kernel/blob/darwin/Documentation/images.md),
+"Which iPhone Darwin is told it is").  That identity is Apple's data: a loader built with it stays on this machine (the
+CI's is built without one, and publishes nothing of this step).
+
+On the phone, from `build/hakios-xnu-kernel` -- everything from RAM, as before:
+
+```sh
+IOS=../ios27 ./bench ramdisk      # the system image into the phone's memory, once: 4.2 GB, two minutes; it stays across runs
+IOS=../ios27 ./bench run          # iOS 27.2: phone_first, every core (BENCH_CMDLINE="cpus=8"), three minutes of it at least
+./bench reboot                    # back in Android
+```
+
+`./bench run` sends the small image with the kernel (`BENCH_RAMDISK`, `$IOS/root26-darwin.apfs`) and the identity
+(`firmware/dodge/identity.bin`: the device tree).  `./bench fresh` before each run but the first restarts the loader and
+sends the resident image again.  The screen cannot be had while a kernel runs (the loader's USB is not answering then):
+`rec_secs=N rec_start=S` in the boot arguments keeps N seconds of it, S seconds after the first frame, and `./bench
+recording OUT.mp4 --frames DIR` brings them back (a third of the panel's resolution).
+
+What the log says when all is well, in its order: `=== init: process 1, started as /darwin/sbin/init ===`, `=== 35 checks, 0
+failed ===`, `$ exec /sbin/launchd.darwin`, `Darwin Bootstrapper Version 7.0.0` (iOS 27.2's launchd), the boot tasks,
+`Returned from calling the FIPS_POST function in the corecrypto.dylib: result = true`, `(boot) <Notice>: Early boot complete.
+Continuing system boot.`, `exec: SpringBoard gets DYLD_INSERT_LIBRARIES=...`, `exec: backboardd gets ...`,
+`MiniIOMobileFramebuffer: opened by backboardd`, then its frames: `fps: ... 60.0 a second while moving` -- the lock screen,
+drawn on the processor (no GPU driver on this branch yet).  `launchd_unsecure_cache=1` (in `boot { }` of `board.dts`) is
+what lets launchd take the jobs of the system image without Apple's signature and AMFI: without it its boot task
+`launchd_cache_loader` aborts ("Unable to find AMFI") and launchd panics.

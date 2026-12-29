@@ -1,0 +1,134 @@
+#!/bin/bash
+# tools/ios-build.sh [STEP...] -- what a boot of iOS on the OnePlus 13 is made of, from this repository and an IPSW of Apple's
+# (27.2 here; 26.6.2 is built the same way: the tree's tools are named for 26 and take 27 as they take it): run in the build
+# container (docker/build.sh image), the kernel built (docker/build.sh kernel) and the firmware of the UEFI built
+# (uefi/build.sh).  The steps are the common repository's own, in the order of its Documentation/darwin26-boot.md; what is
+# the phone's is its device package (board.dts: the board of the kernel, the loader and the small image) and its firmware
+# (fw-*/, into the small image's /fw when a driver asks for it).
+#
+#   IPSW=FILE      the IPSW, to unpack (default: the one file under build/ipsw/).  Without one, IOS is to be an unpacked
+#                  IPSW already: what darwin/tools/unpack.sh leaves, made here before or mounted into the container
+#                  (HAKIOS_IOS=DIR docker/run.sh mounts it as build/ios27)
+#   IOS=DIR        where it is unpacked and what is made of it (default: build/iosNN, NN the IPSW's major version -- build/ios27
+#                  for 27.2 --: the tree's mkjobs.py reads the Darwin version from the name of that directory)
+#   IMAGE=ram|flash   the system image: ram (the default) is the chosen files of the IPSW, what ./bench sends into the phone's
+#                  memory once and the kernel mounts as its root file system (/dev/md0: mkimage26.py --prune, 4.2 GB);
+#                  flash is the system volume as it is, for a phone that keeps it on its own storage (mkimage26.py
+#                  --whole --flash), with darwin-write.py to put it there
+#   FIPS_STORED=HEX FIPS_COMPUTED=HEX
+#                  corecrypto's FIPS self test over the cache as pacstrip rewrote it (darwin/tools/fips26.py): the iPhone's
+#                  cache of 27.2 (24B119, the files here) is the default, read off this phone's first boot; the tool's own
+#                  pair is the iPhone's of 26.6.2.  Another cache gives its two values from the log of a first boot ("In
+#                  variable" is STORED, "MAC generated" is COMPUTED)
+#
+#   tools/ios-build.sh --dir        prints IOS and exits: package.sh and the CI name the system image by it
+#
+#   unpack         darwin/tools/unpack.sh when there is an IPSW and IOS is not unpacked yet; then the cache through
+#                  pacstrip (IOS/dyld-strip: arm64e code made runnable on cores without pointer authentication), and
+#                  fips26.py (corecrypto's self-test value)
+#   loader         the loader, with the identity of that device tree (arch/arm64/boot/build.sh; the iPhone's own, so
+#                  that Darwin 27.2 takes the phone for the device whose files the image holds)
+#   libraries      darwin/userland/inj26.sh: the libraries the kernel inserts into processes
+#   fw             the phone's firmware as the small image's /fw (firmware/dodge/fw: what the drivers of this branch ask
+#                  for, as Linux names it)
+#   small          darwin/userland/root26-darwin.sh: IOS/root26-darwin.apfs (/darwin), with jobs26 for the system image
+#   system         darwin/tools/mkimage26.py: IOS/system.apfs, the root file system of the boot
+#
+#   tools/ios-build.sh                 every step: unpack loader libraries fw small system
+set -eo pipefail
+REPO=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd -P)
+BOARD=dodge
+TREE=$REPO/build/hakios-xnu-kernel
+[ -f "$TREE/Makefile" ] || { echo "ios-build.sh: no tree at $TREE (kernel/apply.sh makes it)" >&2; exit 1; }
+IPSW=${IPSW:-$(ls "$REPO"/build/ipsw/*.ipsw 2>/dev/null | head -1 || true)}
+[ -z "${IPSW:-}" ] || case $IPSW in /*) ;; *) IPSW=$REPO/$IPSW ;; esac
+if [ -z "${IOS:-}" ]; then
+	if [ -n "${IPSW:-}" ]; then
+		MAJOR=$(unzip -p "$IPSW" BuildManifest.plist |
+			python3 -c 'import plistlib, sys; print(plistlib.loads(sys.stdin.buffer.read())["ProductVersion"].split(".")[0])')
+		IOS=$REPO/build/ios$MAJOR
+	else
+		# (no IPSW: the unpacked one under build/, named by its version, or mounted there as build/ios27)
+		found=$(ls -d "$REPO"/build/ios[0-9][0-9] 2>/dev/null || true)
+		[ "$(echo "$found" | grep -c .)" = 1 ] ||
+			{ echo "ios-build.sh: no IPSW under build/ipsw/ and not exactly one unpacked under build/ ($(echo $found | tr '\n' ' ')): IPSW=FILE or IOS=DIR says which" >&2; exit 1; }
+		IOS=$found
+	fi
+fi
+export IOS HAKIOS_BOARD=$BOARD
+[ "${1:-}" != --dir ] || { echo "$IOS"; exit 0; }
+for step in ${*:-unpack loader libraries fw small system}; do
+	case $step in
+	unpack)
+		if [ -f "${IPSW:-}" ] && { [ ! -d "$IOS/rootfs/System" ] || [ ! -d "$IOS/cryptex/os" ]; }; then
+			echo "== unpack: $(basename "$IPSW")"
+			(cd "$TREE" && darwin/tools/unpack.sh "$IPSW" "$IOS")
+		fi
+		[ -d "$IOS/rootfs/System" ] && [ -f "$IOS/DeviceTree.bin" ] ||
+			{ echo "ios-build.sh: $IOS is not an unpacked IPSW (no rootfs/System, or no DeviceTree.bin)" >&2; exit 1; }
+		# shellcheck source=../build/hakios-xnu-kernel/darwin/userland/env.sh
+		source "$TREE/darwin/userland/env.sh"          # (the cross compiler, the SDK, pacstrip: made if it is not there)
+		if [ ! -s "$IOS/dyld-strip/dyld_shared_cache_arm64e" ]; then
+			echo "== pacstrip: the dyld shared cache ($(date '+%T'))"
+			mkdir -p "$IOS/dyld-strip"               # (pacstrip copies the cache's files there itself, into a directory that is)
+			"$PACSTRIP" cache "$IOS/dyld-strip" "$IOS"/dyld/dyld_shared_cache_arm64e{,.[0-9]*}
+			echo "== pacstrip: done ($(date '+%T'))"
+		fi
+		# (the boot task "fips" checks an HMAC over corecrypto's code, which pacstrip changed: the stored value is put right.  The
+		# tool knows the iPhone's cache of 26.6.2; the iPhone's of 27.2 is here, read off this phone's first boot of 27.2
+		# (2026-12-29: "In variable" is STORED, "MAC generated" is COMPUTED) -- the pair renoir's notes have; FIPS_STORED and
+		# FIPS_COMPUTED name another cache's)
+		[ -s "$IOS/model" ] || python3 - "$IOS/BuildManifest.plist" > "$IOS/model" <<'PY'
+import plistlib, sys
+m = plistlib.load(open(sys.argv[1], 'rb'))
+c = m['BuildIdentities'][0]['Info']['DeviceClass']        # the board: n104ap for an iPhone12,1
+print(m['ProductBuildVersion'] + ' ' + c + ' ' + c.rstrip('ap').upper())
+PY
+		echo "   $(cat "$IOS/model")"
+		case $(cut -d' ' -f1 "$IOS/model") in
+		24B119) : "${FIPS_STORED:=AE2C707EB9149A03BA76C9B332CA5C2FBF758191271C221E28EACA40D8065C18}"
+			: "${FIPS_COMPUTED:=F0BBB5196E13FC74FEF80014965B915B0882AD557535BCAA07E34BA4959771D1}" ;;
+		esac
+		if [ -n "${FIPS_STORED:-}" ] && [ -n "${FIPS_COMPUTED:-}" ]; then
+			python3 "$TREE/darwin/tools/fips26.py" "$IOS/dyld-strip" "$FIPS_STORED" "$FIPS_COMPUTED"
+		else
+			python3 "$TREE/darwin/tools/fips26.py" "$IOS/dyld-strip"      # (the tool's own pair: the iPhone's cache of 26.6.2)
+		fi
+		;;
+	loader)
+		echo "== loader (with the identity of $IOS/DeviceTree.bin)"
+		(cd "$TREE" && IOS="$IOS" arch/arm64/boot/build.sh) && ls -la "$TREE/arch/arm64/boot/loader.efi"
+		;;
+	libraries)
+		echo "== libraries"
+		(cd "$TREE" && IOS="$IOS" bash darwin/userland/inj26.sh)
+		;;
+	fw)
+		# the phone's firmware as the small image's /fw, where the drivers of this branch look for it (Linux's names):
+		# nothing yet, until a driver asks (the Wi-Fi's, the GPU's and the audio DSP's are their own features)
+		echo "== the phone's firmware for the small image: $(find "$TREE/firmware/$BOARD/fw" -type f 2>/dev/null | wc -l) files"
+		;;
+	small)
+		echo "== the small image"
+		(cd "$TREE" && IOS="$IOS" bash darwin/userland/root26-darwin.sh)
+		;;
+	system)
+		echo "== the system image ($(date '+%T'))"
+		case ${IMAGE:-ram} in
+		ram)
+			# (the chosen files of the IPSW, for a phone that loads the image into its memory: ./bench ramdisk -- one
+			# fastboot download, so under 4 GiB - 1: RAM_APPS=0 leaves out the user apps that merely take space, as well)
+			(cd "$TREE" && IOS="$IOS" RAM_APPS=0 LAUNCHDAEMONS="$IOS/jobs26" WORK="$IOS/image-tree-prune" \
+				python3 darwin/tools/mkimage26.py --prune "$IOS/system.apfs") ;;
+		flash)
+			# (the system volume as it is -- every language, font, sound and application -- for the phone's own storage:
+			# about twice the pruned one's; darwin-write.py puts it there)
+			(cd "$TREE" && IOS="$IOS" LAUNCHDAEMONS="$IOS/jobs26" WORK="$IOS/image-tree" \
+				python3 darwin/tools/mkimage26.py --whole --flash "$IOS/system.apfs") ;;
+		*) echo "ios-build.sh: IMAGE is ram or flash" >&2; exit 2 ;;
+		esac
+		echo "== the system image: done ($(date '+%T'))"; ls -la "$IOS/system.apfs"
+		;;
+	*) echo "ios-build.sh: no such step: $step (unpack | loader | libraries | fw | small | system)" >&2; exit 2 ;;
+	esac
+done
