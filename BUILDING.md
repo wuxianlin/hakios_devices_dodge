@@ -145,18 +145,31 @@ On the phone, from `build/hakios-xnu-kernel` -- everything from RAM, as before:
 
 ```sh
 IOS=../ios27 ./bench ramdisk      # the system image into the phone's memory, once: 4.2 GB, two minutes; it stays across runs
-IOS=../ios27 ./bench run          # iOS 27.2: phone_first, every core (BENCH_CMDLINE="cpus=8"), three minutes of it at least
+IOS=../ios27 BENCH_SECS=900 ./bench run    # iOS 27.2: a plain run, the board's own arguments (boot { } of board.dts) -- the kernel
+                                           # on the last prime core with the loader keeping its own, the other six cores, the
+                                           # touch screen watched, the brightness the kernel's --, fifteen minutes of it
+./bench screenshot                # the panel as it is now: during a run too (the loader answers the host while the kernel
+                                  # is on another core)
 ./bench reboot                    # back in Android
 ```
 
-`./bench run` sends the small image with the kernel (`BENCH_RAMDISK`, `$IOS/root26-darwin.apfs`) and the identity
-(`firmware/dodge/identity.bin`: the device tree).  `./bench fresh` before each run but the first restarts the loader and
-sends the resident image again.  The screen cannot be had while a kernel runs (the loader's USB is not answering then):
-`rec_secs=N rec_start=S` in the boot arguments keeps N seconds of it, S seconds after the first frame, and `./bench
-recording OUT.mp4 --frames DIR` brings them back (a third of the panel's resolution).
+A defconfig's arguments replace the board's of the same name (`BENCH_DEFCONFIG=NAME`): `phone_first` is one core and every
+part off, what the first boots were made with; `BENCH_CMDLINE="cpus=8 touchscreen=-1"` then names what a run is to have
+(`touchscreen=-1`: the controller brought up and its reports logged, nothing posted to Darwin -- the bring-up look).
 
-What the log says when all is well, in its order: `=== init: process 1, started as /darwin/sbin/init ===`, `=== 35 checks, 0
-failed ===`, `$ exec /sbin/launchd.darwin`, `Darwin Bootstrapper Version 7.0.0` (iOS 27.2's launchd), the boot tasks,
+`./bench run` sends the small image with the kernel (`BENCH_RAMDISK`, `$IOS/root26-darwin.apfs`) and the identity
+(`firmware/dodge/identity.bin`: the device tree).  `./bench fresh` restarts the loader after a run (one kernel a session) and
+means to send the resident image again from its record; where it says it did not, `./bench ramdisk` again before `./bench run`
+-- a kernel without the image has no root, and panics at `/sbin/launchd`.  With the kernel on the loader's own core
+(`cpus=8` without `bootcpu=`: the first boots' way) the loader cannot answer during the run, and `./bench screenshot` says so;
+`rec_secs=N rec_start=S` in the boot arguments then keeps N seconds of the screen, S seconds after the first frame, and
+`./bench recording OUT.mp4 --frames DIR` brings them back (a third of the panel's resolution; `--frames` wants no ffmpeg).
+Sessions of that kind longer than about five minutes have reset the phone (README, Boot).
+
+What the log says when all is well, in its order: `board: dodge (OnePlus 13, sm8750): touch-synaptics`, `synaptics: regulator
+ldob4 at 0x40800: 1800 mV`, `synaptics: identify: TouchComm version byte 0x1, mode 1 (application), part "S3910PA0B0-15.2."`,
+`synaptics: touchscreen ready, 14399x31679, ten contacts; polling IRQ gpio162 at 125 Hz`, `=== init: process 1, started as
+/darwin/sbin/init ===`, `=== 35 checks, 0 failed ===`, `$ exec /sbin/launchd.darwin`, `Darwin Bootstrapper Version 7.0.0` (iOS 27.2's launchd), the boot tasks,
 `Returned from calling the FIPS_POST function in the corecrypto.dylib: result = true`, `(boot) <Notice>: Early boot complete.
 Continuing system boot.`, `exec: SpringBoard gets DYLD_INSERT_LIBRARIES=...`, `exec: backboardd gets ...`,
 `MiniIOMobileFramebuffer: opened by backboardd`, then its frames: `fps: ... 60.0 a second while moving` -- the lock screen,

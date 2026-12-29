@@ -7,9 +7,10 @@
 	description = "OnePlus 13";
 	soc = "sm8750";
 
-	// Nothing yet: a feature is listed once its driver has been seen to work on this board
-	// (Documentation/porting.md goes through them in the order to try).
-	features = <>;
+	// A feature is listed once its driver has been seen to work on this board
+	// (Documentation/porting.md goes through them in the order to try); each is started only with its
+	// boot argument, most with a level that only looks.
+	features = "touch-synaptics";
 
 	// The panel: qcom,mdss_dsi_panel_AA569_P_3_A0019_dsc_cmd ("AA569 P 3 A0019 dsc cmd mode panel")
 	backlight {
@@ -19,6 +20,25 @@
 		max = <4094>;                        // kernel's ran the panel (DCS)
 		bytes = <2>;
 		byte-order = "msb-first";
+	};
+
+	// The touch screen: a Synaptics S3910 (TouchComm) on the SoC's pins driven by hand, GPIO SPI mode 0 -- the
+	// serial engine would want GENI firmware and clock votes this VM cannot give it (seen working on this phone:
+	// multitouch at 125 Hz, through the port on the main kernel's tree).
+	touch {
+		serial-engine = <0>;             // none: GPIO SPI alone, the engine's clocks never voted (synaptics_geni=1 is
+		                                  // not for this phone)
+		clocks = <0 0 0>;                // ... so these are not the phone's, and never used
+		vote-register = <0>;
+		votes = <0 0 0 0 0>;
+		bus-pins = <48 49 50 51>;        // data in (MISO), data out (MOSI), clock, chip select: the controller's node's
+		                                  // spi pins, gpio48 to gpio51 of the TLMM
+		interrupt = <162>;               // its interrupt GPIO (polled: low = a report is waiting)
+		reset = <161>;                   // its reset GPIO
+		io-supply = "ldob4";             // VDD_IO 1.8 V: the PM8550's L4B, by its name in RPMh's command database
+		analog-pmic = <0x98a>;           // AVDD 2.8 V switched by the PM8550VS's GPIO3: SPMI slave 0x9 << 8 | the GPIO
+		                                  // peripheral's high byte 0x8a (its registers 0x40 to 0x46), through the arbiter
+		coordinates = <1440 3168>;       // the panel, should the controller not say its own maxima
 	};
 
 	// The loader under this phone's UEFI, which tells boards apart by the framebuffer the firmware reports.
@@ -35,16 +55,24 @@
 		                                // build packed it)
 	};
 
-	// How the tools start this phone: all eight cores (the two fastest are a second cluster, 0x10000 and 0x10100, which
-	// core-mpidrs of soc.dtsi names; one core is had with `--boot-arg cpus=1`).
+	// How the tools start this phone: every core -- all eight when the kernel starts on the loader's own core, seven
+	// with bootcpu=7 below (the two fastest are a second cluster, 0x10000 and 0x10100, which core-mpidrs of soc.dtsi
+	// names; one core is had with `--boot-arg cpus=1`).
 	boot {
 		fastboot-product = "sun";    // what `fastboot getvar product` answers in its bootloader
 		cpus = <8>;
-		bootargs = "backlight=2", "launchd_unsecure_cache=1";    // the panel's brightness is the kernel's (DCS); and iOS's launchd
-		                                                             // takes its jobs from the cache the system image carries
-		                                                             // without the .sig and AMFI (its boot task launchd_cache_loader:
-		                                                             // without the argument it aborts, "Unable to find AMFI", and
-		                                                             // launchd panics)
+		bootargs = "backlight=2", "launchd_unsecure_cache=1", "touchscreen=1", "synaptics_v1=1",
+			"bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched
+		                 // (touchscreen=1); the touch controller speaks TouchComm version 1 as the
+		                 // S3910 frames it (the third patch of kernel/series); iOS's launchd takes
+		                 // its jobs from the cache the system image carries without the .sig and AMFI
+		                 // (its boot task launchd_cache_loader: without the argument it aborts, "Unable
+		                 // to find AMFI", and launchd panics); and the kernel starts on the last prime
+		                 // core, the loader keeping its own core and the host's bench feeding the
+		                 // watchdog (./bench answers during the run: screenshots, the live log) -- a
+		                 // session of the kernel on the loader's own core (cpus=8 without this)
+		                 // stopped feeding the watchdog between five and nine minutes in, on
+		                 // 2026-12-30, and the phone reset: not yet looked into
 	};
 
 	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte

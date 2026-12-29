@@ -30,9 +30,11 @@
 	// The SoC's own pins (TLMM), for the part drivers that drive them: the touch controllers', the speaker
 	// amplifier's, the haptic motor's, the cameras'.
 	pins {
-		tlmm = <0x0f000000>;            // where GPIO 0's registers are; GPIO n's are 0x1000 n further. The pin
-		                                // controller's node (qcom,msm-cdc-pinctrl): in Linux's trees its reg; in
-		                                // the vendor's, whose reg is the whole 16 MiB block, 0x100000 above it
+		tlmm = <0x0f100000>;            // where GPIO 0's registers are; GPIO n's are 0x1000 n further. The pin
+		                                // controller's node (qcom,sun-pinctrl, pinctrl@f000000): the phone's tree gives
+		                                // the whole 16 MiB block, and the registers are 0x100000 into it -- as this
+		                                // phone's port ran with through all of its rounds on the main kernel's tree
+		                                // (tools/boards.py new wrote the block's start, 0x0f000000)
 	};
 
 	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",
@@ -43,6 +45,16 @@
 		observer = <0x0c440000>;        // "obsrvr": reads
 		ee = <0>;                       // qcom,ee; optional, 0 if left out
 		channels = <0x0c500000>;        // "chnls": writes; optional, needed only by the drivers that write to a PMIC
+	};
+
+	// RPMh (the resources' votes: a regulator of a PMIC's, a bus clock's), for the part drivers that ask for one:
+	// the touch controller's supplies, the GPU's, the audio DSP's.
+	rpmh {
+		cmd-db = <0x81c60000>;          // the reserved-memory node with compatible "qcom,cmd-db": its address
+		cmd-db-size = <0x20000>;        // ... and its size
+		rsc = <0x16520000>;             // the qcom,rpmh-rsc with qcom,drv-id = <2> (apps_rsc): its reg "drv-2"
+		                                // (drv-0 at 0x16500000, drv-1 at 0x16510000, each 0x10000)
+		tcs-offset = <0xd00>;           // qcom,tcs-offset of that node
 	};
 
 	// The SMMU between the SoC's devices and memory, for the part drivers that give a device its addresses

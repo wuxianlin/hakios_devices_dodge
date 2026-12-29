@@ -1,0 +1,654 @@
+diff --git a/Documentation/features.md b/Documentation/features.md
+index b6e552df..d19d2c93 100644
+--- a/Documentation/features.md
++++ b/Documentation/features.md
+@@ -34,7 +34,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
+ | `imu-bmi160` | `pins { }` | `imu { }`: `sda`, `scl`, `interrupt`, `address`, `full-scale`, `mount` | `sensors=1 looks; sensors=2 follows the orientation` |
+ | `touch-ft5x06` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
+ | `bluetooth-wcn6750` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-wcn6750 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
+-| `touch-synaptics` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `analog-supply`, `analog-enable` | `touchscreen=-1 logs; touchscreen=1` |
++| `touch-synaptics` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, and how it is powered: `analog-supply` with `analog-enable` (the pin switches the I/O rail), or `io-supply` with `analog-enable` (the pin switches the analog rail) or with `analog-pmic` (a PMIC's GPIO switches it; `spmi { }`); GPIO SPI alone where `serial-engine` is 0 | `touchscreen=-1 logs; touchscreen=1` |
+ | `touch-spi` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt` | `touchscreen=-1 looks; touchscreen=1` |
+ 
+ The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
+diff --git a/arch/arm64/boot/dts/_template/board.dts b/arch/arm64/boot/dts/_template/board.dts
+index 11b65fb3..75672c64 100644
+--- a/arch/arm64/boot/dts/_template/board.dts
++++ b/arch/arm64/boot/dts/_template/board.dts
+@@ -102,7 +102,12 @@
+ 		// reset = <105>;               // ... and its reset GPIO (touch-spi: left out where it has none)
+ 		// io-supply = "ldoc2";         // its 1.8 V supply (vdd/iovdd-supply) by its RPMh name: L2C is "ldoc2"
+ 		// analog-supply = "ldoc7";     // touch-ft3658u: its 3.3 V supply the same way
+-		// analog-enable = <107>;       // touch-goodix: the GPIO that switches its analog supply on (avdd-gpio)
++		// analog-enable = <107>;       // touch-goodix: the GPIO that switches its analog supply on (avdd-gpio);
++		//                              // touch-synaptics: where io-supply is RPMh's, the same; where analog-supply is
++		//                              // RPMh's, the GPIO that switches its 1.8 V rail's fixed regulator instead
++		// analog-pmic = <0x98a>;       // touch-synaptics: its analog supply switched by a GPIO of a PMIC, through the SPMI
++		//                              // arbiter: SPMI slave << 8 | the peripheral's high byte (the OnePlus 13's PM8550VS
++		//                              // GPIO3 is 0x98a); the GPIO is powered off and on again as Android has it
+ 		// vendor-pins = <68 96>;       // touch-goodix: the two straps that say whose controller is fitted
+ 		// coordinates = <10800 24000>; // touch-goodix: the largest x and y it reports (goodix,panel-max-x and -y,
+ 		//                              // or focaltech,display-coords' last two, of the controller's node);
+diff --git a/drivers/board/board.h b/drivers/board/board.h
+index 89bb37bf..852f81fe 100644
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -290,7 +290,10 @@ struct darwin_board {
+ 		uint8_t data_in, data_out, clock, chip_select;  /* the bus's four pins of the SoC */
+ 		uint8_t interrupt;              /* low: the chip has a report (a Novatek's: a pulse up) */
+ 		int16_t reset;                  /* low: in reset; -1: none (a chip that is one with the panel's may have none) */
+-		int16_t analog_enable;          /* a pin that switches the chip's analog supply on, -1: none */
++		int16_t analog_enable;          /* a pin that switches the chip's analog supply on, -1: none (touch-synaptics, where
++		                                 * analog_supply is RPMh's: the one that switches its I/O rail's fixed regulator) */
++		uint16_t analog_pmic;           /* a PMIC's GPIO that switches the chip's analog supply on, through the SPMI arbiter:
++		                                 * SPMI slave << 8 | the peripheral's high byte; 0: none (touch-synaptics) */
+ 		int16_t vendor_pin[2];          /* two straps that say which maker's controller is fitted, -1: none */
+ 		const char *io_supply, *analog_supply;  /* regulators by their names in RPMh's command database; NULL: none */
+ 		uint32_t max_x, max_y;          /* the largest coordinates the controller reports; 0: not said */
+diff --git a/drivers/input/synaptics.c b/drivers/input/synaptics.c
+index e3acb3cf..0c2f71e6 100644
+--- a/drivers/input/synaptics.c
++++ b/drivers/input/synaptics.c
+@@ -15,10 +15,21 @@
+  * Polling replaces Linux IRQ delivery; the interrupt pin is polled, low =
+  * a message is waiting.
+  *
+- * The board's touch { } for this chip: analog_supply is the analog rail's
+- * RPMh name (chenfeng: PMXR2230 L14, "ldob14", 3.3 V) and analog_enable is
+- * the pin that switches the I/O rail (chenfeng: gpio46, the fixed
+- * touch_avdd_vreg wired as iovdd-supply); there is no io_supply name.
++ * The board's touch { } for this chip says how it is powered, as the phone
++ * has it: the I/O rail (1.8 V) is RPMh's io_supply (haotian: "ldob12"), or
++ * the fixed regulator that the pin analog_enable switches where the analog
++ * rail is RPMh's analog_supply (chenfeng: "ldob14", 3.3 V; gpio46); the
++ * analog rail is analog_supply, or the pin analog_enable where io-supply is
++ * RPMh's (haotian: gpio114), or a PMIC's GPIO, analog_pmic, switched through
++ * the SPMI arbiter (the OnePlus 13: PM8550VS GPIO3, 0x98a)). serial-engine 0:
++ * GPIO SPI alone, the engine's clocks never voted (a phone whose engine wants
++ * firmware this VM cannot give it). synaptics_v1=1: the protocol's version 1
++ * as the S3910 frames it over SPI -- after every reset one byte on the bus
++ * alone (0x07, Android's detect_device), then a message read as the four
++ * bytes of its header in one frame and its payload in another of exactly its
++ * length; a frame clocked for more than that leaves the chip waiting for the
++ * rest, and it answers no command after -- and, before any command, out of
++ * deep sleep and rezeroed (the OnePlus 13, 2026-12-29).
+  * coordinates are the panel's size; reports carry pixels << 4 (chenfeng
+  * hardware, 2026-12-20: y reached 43999 of 2750 << 4), so the fallback
+  * largest x/y is the panel size << 4 until the application info says the
+@@ -102,8 +113,12 @@ syn_sleep_ms(uint32_t ms)
+ /* ---- the analog supply (RPMh) -------------------------------------------------------------------- */
+ 
+ #include "soc.h"                     /* RPMh, and a regulator of its on and off */
++#include "spmi.h"                    /* the PMIC arbiter, for the analog supply's GPIO */
+ 
+-static uint32_t analog_supply_at;
++static uint32_t analog_supply_at, io_supply_at;
++
++#define HAS_IO_PIN              (WIRED->analog_enable >= 0)
++#define HAS_PMIC                (WIRED->analog_pmic != 0)
+ 
+ /* One of the board's regulators on; what went wrong is said. */
+ static bool
+@@ -132,6 +147,126 @@ supply_off(const char *name, uint32_t *voted)
+ 	printf("synaptics: regulator %s: %s\n", name, problem == NULL ? "vote withdrawn" : problem);
+ }
+ 
++/* ---- the analog supply switched by a PMIC's GPIO (through the SPMI arbiter) --------------------------- */
++
++/* A Qualcomm PMIC GPIO peripheral's registers (Linux's drivers/input/misc/pmic8xxx-pwrkey.c has the EN_CTL one;
++ * the vendor's pinctrl-pmic.c the rest) */
++#define PMIC_GPIO_MODE_CTL       0x40    /* 0x02: an output, digital */
++#define PMIC_GPIO_DIG_VIN_CTL    0x41
++#define PMIC_GPIO_DIG_PULL_CTL   0x42
++#define PMIC_GPIO_DIG_IN_CTL     0x43
++#define PMIC_GPIO_LVL_CTL        0x44    /* 0x80: the output high */
++#define PMIC_GPIO_EN_CTL         0x46    /* 0x80: enabled */
++
++static struct darwin_spmi arb;
++static bool arb_mapped;
++static vm_offset_t pmic_write;             /* the channel's registers for writing; 0: not ours to write through */
++static int pmic_channel = -1;              /* the channel of the GPIO's peripheral; -1: none such */
++static uint8_t pmic_found[7];              /* the GPIO's registers 0x40 to 0x46 as found */
++
++/* The arbiter mapped, the channel of the board's peripheral taken, the GPIO's registers read as they are */
++static bool
++pmic_gpio_find(void)
++{
++	const char *problem = NULL;
++	bool ours = false;
++
++	if (!arb_mapped) {
++		arb_mapped = darwin_spmi_map(&arb);
++	}
++	if (!arb_mapped) {
++		printf("synaptics: the PMIC arbiter is not one of versions 5, 7 and 8 (version %#x), or the SoC file has no spmi { }: "
++		    "the analog supply's GPIO is not reached\n", arb.version);
++		return false;
++	}
++	pmic_channel = darwin_spmi_find(&arb, WIRED->analog_pmic, &ours);
++	if (pmic_channel >= 0) {
++		darwin_spmi_lock();
++		problem = darwin_spmi_read(darwin_spmi_observer(&arb, pmic_channel), PMIC_GPIO_MODE_CTL, pmic_found, 7);
++		darwin_spmi_unlock();
++	}
++	printf("synaptics: the analog supply's GPIO, peripheral %#x: ", WIRED->analog_pmic);
++	if (pmic_channel < 0) {
++		printf("no channel of the arbiter is it\n");
++		return false;
++	}
++	printf("channel %d%s, its registers as found:", pmic_channel, ours ? "" : ", not ours to write through");
++	if (problem != NULL) {
++		printf(" not read (%s)\n", problem);
++		return false;
++	}
++	for (unsigned i = 0; i < 7; i++) {
++		printf(" %02x", pmic_found[i]);
++	}
++	printf("\n");
++	if (!ours) {
++		return false;
++	}
++	pmic_write = darwin_spmi_map_write(&arb, pmic_channel);
++	if (pmic_write == 0) {
++		printf("synaptics: the SoC file has no spmi { } channels: the GPIO cannot be written\n");
++	}
++	return pmic_write != 0;
++}
++
++/* The analog supply on: the GPIO switched off and on again -- the chip has been powered since the bootloader's own
++ * start, and without that its firmware's report engine never starts (the OnePlus 13) --, configured as the registers
++ * were found where they are an output's, else as the OnePlus 13's are (Android's live values: mode output, vin 1, pull 4,
++ * the output high). */
++static bool
++pmic_gpio_on(void)
++{
++	static const uint8_t oneplus13[7] = { 0x02, 0x01, 0x04, 0x00, 0x80, 0x01, 0x80 };
++	const uint8_t *as = pmic_found[0] == 0x02 ? pmic_found : oneplus13;
++	const char *problem;
++	uint8_t now[7];
++
++	if (!pmic_gpio_find()) {
++		return false;
++	}
++	darwin_spmi_lock();
++	problem = darwin_spmi_write(pmic_write, PMIC_GPIO_EN_CTL, 0x00);
++	darwin_spmi_unlock();
++	if (problem != NULL) {
++		printf("synaptics: the analog supply's GPIO does not switch off: %s\n", problem);
++		return false;
++	}
++	syn_sleep_ms(100);
++	darwin_spmi_lock();
++	for (unsigned i = 0; i < 6 && problem == NULL; i++) {
++		problem = darwin_spmi_write(pmic_write, PMIC_GPIO_MODE_CTL + i, as[i]);
++	}
++	if (problem == NULL) {
++		problem = darwin_spmi_write(pmic_write, PMIC_GPIO_EN_CTL, as[6] | 0x80);
++	}
++	if (problem == NULL) {
++		problem = darwin_spmi_read(darwin_spmi_observer(&arb, pmic_channel), PMIC_GPIO_MODE_CTL, now, 7);
++	}
++	darwin_spmi_unlock();
++	if (problem != NULL) {
++		printf("synaptics: the analog supply's GPIO: %s\n", problem);
++		return false;
++	}
++	printf("synaptics: the analog supply's GPIO switched on; its registers now:");
++	for (unsigned i = 0; i < 7; i++) {
++		printf(" %02x", now[i]);
++	}
++	printf("\n");
++	return (now[6] & 0x80) != 0;
++}
++
++/* ... and off again: as far as this driver switched it, where it was off as found */
++static void
++pmic_gpio_off(void)
++{
++	if (pmic_write == 0 || (pmic_found[6] & 0x80) != 0) {
++		return;
++	}
++	darwin_spmi_lock();
++	(void)darwin_spmi_write(pmic_write, PMIC_GPIO_EN_CTL, pmic_found[6]);
++	darwin_spmi_unlock();
++}
++
+ /* ---- clocks (GCC), only for the opt-in GENI path -------------------------------------------------- */
+ 
+ #define GCC_PHYS                (darwin_board()->clocks.gcc)
+@@ -249,7 +384,9 @@ syn_bitbang_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
+ }
+ 
+ static bool (*spi_transfer)(const uint8_t *, uint8_t *, uint32_t) = syn_bitbang_transfer;
+-static uint32_t flip, trace, use_geni, spi_hz = 10000000;
++static uint32_t flip, trace, use_geni, tcm_v1, spi_hz = 10000000;
++static unsigned max_cfg;                /* the report configuration's size as the application info names it */
++static bool report_counted;             /* the reports begin with the count of the contacts in them (the S3910's) */
+ static bool looking_only;               /* touchscreen=-1: log, never post */
+ static unsigned max_x = 1236 << 4, max_y = 2750 << 4;  /* report units: board pixels << 4, until app info */
+ static struct { bool down; uint32_t x, y; } contact[SYNAPTICS_CONTACTS];
+@@ -276,6 +413,9 @@ static struct { uint32_t polls, reports, bad, positions, messages; } seen;
+ #define TCM_CMD_GET_APP_INFO    0x20
+ #define TCM_CMD_GET_TOUCH_CFG   0x25
+ #define TCM_CMD_SET_TOUCH_CFG   0x26
++#define TCM_CMD_REZERO          0x27
++#define TCM_CMD_EXIT_DEEP_SLEEP 0x2d
++#define TCM_CMD_SET_DYNAMIC_CONFIG 0x24
+ #define TCM_REPORT_IDENTIFY     0x10
+ #define TCM_REPORT_TOUCH        0x11
+ #define TCM_STATUS_IDLE         0x00
+@@ -311,6 +451,57 @@ tcm_read_message(void)
+ 	static uint8_t chunk[TCM_CHUNK], stream[TCM_PAYLOAD_MAX + 8];
+ 	unsigned have = 0, want;
+ 
++	if (tcm_v1) {
++		/* Version 1 over SPI, as the S3910 has it: the header alone, four bytes in a frame; then the payload in a
++		 * frame of its own length, [0xa5, 0x03, payload..., 0x5a]. */
++		uint8_t head[4];
++
++		memset(head, 0, sizeof(head));
++		if (!syn_transfer(NULL, head, 4)) {
++			return false;
++		}
++		if (head[0] != TCM_MARKER) {
++			if (raw_logged < 8) {
++				raw_logged++;
++				printf("synaptics: no message marker: %02x %02x %02x %02x (IRQ %s)\n", head[0], head[1], head[2], head[3],
++				    gpio_get(PIN_INT) ? "high" : "low");
++			}
++			return false;
++		}
++		msg_code = head[1];
++		want = head[2] | ((unsigned)head[3] << 8);
++		if (trace) {
++			printf("synaptics: read: the header %02x %02x %02x %02x (IRQ %s)\n", head[0], head[1], head[2], head[3],
++			    gpio_get(PIN_INT) ? "high" : "low");
++		}
++		/* A status has no payload to read, as a rule; idle (0) and invalid (0xff) never have. The S3910 answers a command
++		 * that has one with the ok status (1) and the payload's length in the header, the payload in the continued
++		 * frame: so a status with a length is read on, like a report (the OnePlus 13) */
++		if (msg_code == TCM_STATUS_IDLE || msg_code == 0xff || want == 0) {
++			msg_length = 0;
++			seen.messages++;
++			return true;
++		}
++		if (want > TCM_PAYLOAD_MAX) {
++			printf("synaptics: message code %#x claims %u payload bytes; dropped\n", msg_code, want);
++			return false;
++		}
++		memset(stream, 0, sizeof(stream));
++		if (!syn_transfer(NULL, stream, want + 3) || stream[0] != TCM_MARKER || stream[1] != TCM_STATUS_CONTINUED ||
++		    stream[want + 2] != TCM_END) {
++			printf("synaptics: message %#x: its continued frame of %u bytes is not [a5 03 ... 5a]: %02x %02x .. %02x\n",
++			    msg_code, want, stream[0], stream[1], stream[want + 2]);
++			return false;
++		}
++		if (trace) {
++			printf("synaptics: read: the continued frame of %u bytes: %02x %02x %02x %02x .. %02x\n", want + 3,
++			    stream[0], stream[1], stream[2], stream[3], stream[want + 2]);
++		}
++		memcpy(msg_payload, stream + 2, want);
++		msg_length = want;
++		seen.messages++;
++		return true;
++	}
+ 	memset(chunk, 0, sizeof(chunk));
+ 	if (!syn_transfer(NULL, chunk, TCM_CHUNK)) {
+ 		return false;
+@@ -393,10 +584,10 @@ tcm_dispatch(void)
+ static bool
+ tcm_command(uint8_t command, const uint8_t *payload, unsigned length, uint8_t want_report)
+ {
+-	static uint8_t frame[3 + 64];
++	static uint8_t frame[3 + 256];
+ 	uint64_t deadline;
+ 
+-	if (length > 64) {
++	if (length > 256) {
+ 		return false;
+ 	}
+ 	frame[0] = command;
+@@ -425,12 +616,27 @@ tcm_command(uint8_t command, const uint8_t *payload, unsigned length, uint8_t wa
+ 					if (want_report == 0) {
+ 						return true;
+ 					}
++					/* The S3910 answers a command that has a payload with it in the ok status itself (the header's
++					 * code 1, then the payload), not in a report of the command's code: that message is the
++					 * answer (the OnePlus 13) */
++					if (msg_length != 0) {
++						return true;
++					}
+ 					/* an ack before the report: keep waiting */
++					if (trace) {
++						printf("synaptics: command %#x: an ack (%#x, %u bytes) before the report %#x\n",
++						    command, msg_code, msg_length, want_report);
++					}
+ 				} else if (msg_code == 0x0f || msg_code == 0xff) {
+ 					printf("synaptics: command %#x answered error status %#x\n",
+ 					    command, msg_code);
+ 					return false;
+ 				} else if (msg_code != TCM_STATUS_BUSY) {
++					if (trace) {
++						printf("synaptics: command %#x: a message %#x of %u bytes while waiting for %#x: %02x %02x %02x %02x\n",
++						    command, msg_code, msg_length, want_report, msg_payload[0], msg_payload[1], msg_payload[2],
++						    msg_payload[3]);
++					}
+ 					tcm_dispatch();
+ 				}
+ 			}
+@@ -493,6 +699,10 @@ syn_report_touch(const uint8_t *payload, unsigned length)
+ {
+ 	struct synaptics_contact frame[SYNAPTICS_CONTACTS];
+ 
++	if (report_counted && length > 0) {
++		payload++;                    /* the count of the contacts that follow, five bytes each */
++		length--;
++	}
+ 	if (trace && seen.reports < 4 && length >= SYNAPTICS_CONTACT_BYTES) {
+ 		printf("synaptics: touch report %u bytes: %02x %02x %02x %02x %02x\n",
+ 		    length, payload[0], payload[1], payload[2], payload[3], payload[4]);
+@@ -554,6 +764,14 @@ syn_reset(void)
+ 	syn_sleep_ms(10);               /* reset-active-ms */
+ 	gpio_set(PIN_RESET, true);
+ 	syn_sleep_ms(200);              /* reset-delay-ms */
++	if (tcm_v1) {
++		/* One byte on the bus alone, which puts the S3910's protocol where a message's header follows: Android's
++		 * detect_device does it after every reset; without it a reset chip reports nothing again */
++		const uint8_t magic = 0x07;
++
++		(void)syn_transfer(&magic, NULL, 1);
++		syn_wait_us(100);
++	}
+ }
+ 
+ /* Drain whatever the chip sends on its own after reset (the identify
+@@ -591,6 +809,11 @@ syn_probe(void)
+ 	/* The identify report is sent at startup; ask again explicitly too. */
+ 	bool identified = syn_drain_startup();
+ 
++	if (tcm_v1) {
++		/* what the S3910 wants before it answers anything (the OnePlus 13's driver): out of deep sleep, rezeroed */
++		(void)tcm_command(TCM_CMD_EXIT_DEEP_SLEEP, NULL, 0, 0);
++		(void)tcm_command(TCM_CMD_REZERO, NULL, 0, 0);
++	}
+ 	if (tcm_command(TCM_CMD_IDENTIFY, NULL, 0, TCM_REPORT_IDENTIFY)) {
+ 		syn_log_identify(msg_payload, msg_length);
+ 		identified = msg_length >= 18 && msg_payload[1] == 1;
+@@ -598,8 +821,9 @@ syn_probe(void)
+ 			return false;
+ 		}
+ 	} else if (!identified) {
+-		printf("synaptics: no identify answer; check power (ldob14 + gpio%u), reset gpio%u, "
+-		    "SPI pins %u-%u, IRQ gpio%u level\n", PIN_IO_ENABLE, PIN_RESET, PIN_DATA0, PIN_CS, PIN_INT);
++		printf("synaptics: no identify answer; check power (io %s, analog %s, pin gpio%u, PMIC %#x), reset gpio%u, "
++		    "SPI pins %u-%u, IRQ gpio%u level\n", WIRED->io_supply ? WIRED->io_supply : "-", WIRED->analog_supply ? WIRED->analog_supply : "-",
++		    PIN_IO_ENABLE, WIRED->analog_pmic, PIN_RESET, PIN_DATA0, PIN_CS, PIN_INT);
+ 		return false;
+ 	}
+ 
+@@ -608,11 +832,12 @@ syn_probe(void)
+ 		unsigned app_max_x = synaptics_le16(msg_payload + 32);
+ 		unsigned app_max_y = synaptics_le16(msg_payload + 34);
+ 
++		max_cfg = synaptics_le16(msg_payload + 12);
+ 		printf("synaptics: app info: version %#x status %#x max_x %u max_y %u max_objects %u "
+-		    "buttons %u rows %u cols %u\n", synaptics_le16(msg_payload),
++		    "buttons %u rows %u cols %u, a report configuration of up to %u bytes\n", synaptics_le16(msg_payload),
+ 		    synaptics_le16(msg_payload + 2), app_max_x, app_max_y,
+ 		    synaptics_le16(msg_payload + 36), synaptics_le16(msg_payload + 38),
+-		    synaptics_le16(msg_payload + 40), synaptics_le16(msg_payload + 42));
++		    synaptics_le16(msg_payload + 40), synaptics_le16(msg_payload + 42), max_cfg);
+ 		if (app_max_x > 0 && app_max_x <= 65535 && app_max_y > 0 && app_max_y <= 65535) {
+ 			max_x = app_max_x;
+ 			max_y = app_max_y;
+@@ -631,7 +856,27 @@ syn_probe(void)
+ 		}
+ 		printf("\n");
+ 	}
+-	if (!tcm_command(TCM_CMD_SET_TOUCH_CFG, touch_config, sizeof(touch_config), 0)) {
++	if (tcm_v1) {
++		/* The S3910 takes the configuration as the whole block of the size the application info names, zero after
++		 * the entries; and its reports then begin with the count of the contacts in them (0x18: the number of active
++		 * objects, 8 bits), five bytes each after: the configuration the OnePlus 13's driver proved on it */
++		static uint8_t block[256];
++		static const uint8_t counted[] = { 0x18, 8, 1 /* FOREACH_OBJECT */, 6 /* OBJECT_N_INDEX */, 4,
++		    7 /* CLASSIFICATION */, 4, 8 /* X_POSITION */, 16, 9 /* Y_POSITION */, 16, 3 /* FOREACH_END */, 0 /* END */ };
++		unsigned size = max_cfg > sizeof(counted) && max_cfg <= sizeof(block) ? max_cfg : sizeof(counted);
++
++		memset(block, 0, sizeof(block));
++		memcpy(block, counted, sizeof(counted));
++		if (!tcm_command(TCM_CMD_SET_TOUCH_CFG, block, size, 0)) {
++			printf("synaptics: SET_TOUCH_REPORT_CONFIG refused; reports keep the firmware's own format\n");
++		} else if (tcm_command(TCM_CMD_GET_TOUCH_CFG, NULL, 0, TCM_CMD_GET_TOUCH_CFG)) {
++			bool same = msg_length >= sizeof(counted) && memcmp(msg_payload, counted, sizeof(counted)) == 0;
++
++			printf("synaptics: touch report config %s the counted five-byte format (%u bytes of %u)\n",
++			    same ? "is" : "is NOT", msg_length, size);
++			report_counted = same;
++		}
++	} else if (!tcm_command(TCM_CMD_SET_TOUCH_CFG, touch_config, sizeof(touch_config), 0)) {
+ 		printf("synaptics: SET_TOUCH_REPORT_CONFIG refused; reports keep the firmware's own "
+ 		    "format (chenfeng's default is the same 5 bytes per present contact)\n");
+ 	} else if (tcm_command(TCM_CMD_GET_TOUCH_CFG, NULL, 0, TCM_CMD_GET_TOUCH_CFG)) {
+@@ -649,6 +894,15 @@ syn_probe(void)
+ 			return false;
+ 		}
+ 	}
++	if (tcm_v1) {
++		/* What the OnePlus 13's driver sets after: no dozing, no touch-and-hold, none of the chip's own gestures,
++		 * 150 Hz -- each refused without a word where the firmware has it otherwise */
++		static const uint8_t dynamic[][3] = { { 0x01, 1, 0 }, { 0xd4, 0, 0 }, { 0xfe, 0, 0 }, { 0xf2, 150, 0 }, { 0xf5, 150, 0 } };
++
++		for (unsigned i = 0; i < sizeof(dynamic) / sizeof(dynamic[0]); i++) {
++			(void)tcm_command(TCM_CMD_SET_DYNAMIC_CONFIG, dynamic[i], 3, 0);
++		}
++	}
+ 	printf("synaptics: touch reports enabled, coordinates %ux%u\n", max_x, max_y);
+ 	return true;
+ }
+@@ -658,6 +912,7 @@ syn_probe(void)
+ #define PINS                    7
+ static unsigned pin_number[PINS];
+ static uint32_t pin_found_cfg[PINS], pin_found_io[PINS];
++static unsigned pin_count = PINS;         /* the I/O or analog pin's, where the board has one (PINS - 1: none) */
+ static bool pins_found;
+ 
+ static void
+@@ -665,7 +920,8 @@ pins_record(void)
+ {
+ 	const unsigned pins[PINS] = { PIN_DATA0, PIN_DATA1, PIN_CLK, PIN_CS, PIN_INT, PIN_RESET, PIN_IO_ENABLE };
+ 
+-	for (unsigned i = 0; i < PINS; i++) {
++	pin_count = HAS_IO_PIN ? PINS : PINS - 1;
++	for (unsigned i = 0; i < pin_count; i++) {
+ 		pin_number[i] = pins[i];
+ 		pin_found_cfg[i] = rd(GPIO_CFG(pins[i]));
+ 		pin_found_io[i] = rd(GPIO_IO(pins[i]));
+@@ -686,9 +942,13 @@ syn_power_off(void)
+ 	}
+ 	gpio_output(PIN_RESET, false, PULL_UP, 8);
+ 	supply_off(WIRED->analog_supply, &analog_supply_at);
+-	gpio_output(PIN_IO_ENABLE, false, PULL_NONE, 2);
++	if (HAS_IO_PIN) {
++		gpio_output(PIN_IO_ENABLE, false, PULL_NONE, 2);
++	}
++	pmic_gpio_off();
++	supply_off(WIRED->io_supply, &io_supply_at);
+ 	(void)darwin_cc_undo(&gcc_journal);
+-	for (unsigned i = 0; i < PINS; i++) {
++	for (unsigned i = 0; i < pin_count; i++) {
+ 		if (pin_number[i] != PIN_RESET) {
+ 			wr(GPIO_IO(pin_number[i]), pin_found_io[i] & 2);
+ 		}
+@@ -701,17 +961,39 @@ syn_power_off(void)
+ static bool
+ syn_bring_up(void)
+ {
+-	printf("synaptics: serial engine at %#x; reset gpio%u, IRQ gpio%u, I/O enable gpio%u; analog %s; %s\n",
+-	    WIRED->serial_engine, PIN_RESET, PIN_INT, PIN_IO_ENABLE, WIRED->analog_supply,
++	printf("synaptics: serial engine at %#x%s; reset gpio%u, IRQ gpio%u, supply pin gpio%u, supply GPIO %#x; I/O %s, analog %s; %s\n",
++	    WIRED->serial_engine, WIRED->serial_engine == 0 ? " (none: GPIO SPI alone)" : "", PIN_RESET, PIN_INT, PIN_IO_ENABLE,
++	    WIRED->analog_pmic, WIRED->io_supply ? WIRED->io_supply : "-", WIRED->analog_supply ? WIRED->analog_supply : "-",
+ 	    looking_only ? "looking only (touchscreen=-1): reports logged, nothing posted" : "posting touches");
+ 	pins_record();
+ 	gpio_output(PIN_RESET, false, PULL_UP, 8);
+ 	gpio_configure(PIN_INT, 0, PULL_UP, 8, false);
+-	/* I/O rail first (gpio46 fixed regulator), then analog 3.3 V; 50 ms
+-	 * power delay before reset is released (the phone tree's numbers). */
+-	gpio_output(PIN_IO_ENABLE, true, PULL_NONE, 2);
++	/* The I/O rail first, 1.8 V: RPMh's io_supply, or where the analog rail is RPMh's the fixed regulator that the
++	 * pin switches; then the analog rail: RPMh's analog_supply, or the pin, or a PMIC's GPIO.  50 ms power delay
++	 * before the reset is released (the phone tree's numbers). */
++	if (WIRED->io_supply != NULL) {
++		if (!supply_on(WIRED->io_supply, 1800, &io_supply_at)) {
++			return false;
++		}
++	} else if (HAS_IO_PIN && WIRED->analog_supply != NULL) {
++		gpio_output(PIN_IO_ENABLE, true, PULL_NONE, 2);
++	} else {
++		printf("synaptics: the I/O rail is not said: neither io_supply, nor analog_supply with the pin (analog_enable) that switches it\n");
++		return false;
++	}
+ 	syn_sleep_ms(1);
+-	if (!supply_on(WIRED->analog_supply, 3300, &analog_supply_at)) {
++	if (WIRED->analog_supply != NULL) {
++		if (!supply_on(WIRED->analog_supply, 3300, &analog_supply_at)) {
++			return false;
++		}
++	} else if (WIRED->io_supply != NULL && HAS_IO_PIN) {
++		gpio_output(PIN_IO_ENABLE, true, PULL_NONE, 2);
++	} else if (HAS_PMIC) {
++		if (!pmic_gpio_on()) {
++			return false;
++		}
++	} else {
++		printf("synaptics: the analog rail is not said: neither analog_supply, nor the pin (analog_enable) with io_supply, nor a PMIC's GPIO (analog_pmic)\n");
+ 		return false;
+ 	}
+ 	syn_sleep_ms(50);
+@@ -867,12 +1149,17 @@ darwin_synaptics_init(void)
+ 	if (!PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled)) || !enabled) { return; }
+ 	looking_only = enabled == -1;
+ 	/* (called only on a board that lists "touch-synaptics": drivers/board/drivers.c) */
+-	if (darwin_board()->pins.tlmm == 0 || darwin_board()->clocks.gcc == 0 || darwin_board()->rpmh.cmd_db == 0) {
+-		printf("synaptics: disabled: the SoC file does not say where the pins, the clock controller and RPMh are (pins { }, clocks { }, rpmh { })\n");
++	if (darwin_board()->pins.tlmm == 0 ||
++	    ((WIRED->io_supply != NULL || WIRED->analog_supply != NULL) && darwin_board()->rpmh.cmd_db == 0) ||
++	    (HAS_PMIC && darwin_board()->spmi.core == 0) ||
++	    (use_geni && (darwin_board()->clocks.gcc == 0 || WIRED->serial_engine == 0))) {
++		printf("synaptics: disabled: the SoC file does not say what the wiring needs (pins { }; rpmh { } with a supply of RPMh's; "
++		    "spmi { } with a PMIC's GPIO; clocks { } and touch { } serial-engine with the engine)\n");
+ 		return;
+ 	}
+-	if (WIRED->serial_engine == 0 || WIRED->analog_supply == NULL || WIRED->analog_enable < 0) {
+-		printf("synaptics: disabled: the board file does not say how the controller is wired (touch { }, with analog_supply and analog_enable)\n");
++	if (WIRED->io_supply == NULL && WIRED->analog_supply == NULL && !HAS_IO_PIN && !HAS_PMIC) {
++		printf("synaptics: disabled: the board file does not say how the controller is powered (touch { }: io_supply, analog_supply, "
++		    "analog_enable or analog_pmic)\n");
+ 		return;
+ 	}
+ 	if (WIRED->max_x != 0 && WIRED->max_y != 0) {
+@@ -888,6 +1175,7 @@ darwin_synaptics_init(void)
+ 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
+ 	PE_parse_boot_argn("synaptics_trace", &trace, sizeof(trace));
+ 	PE_parse_boot_argn("synaptics_geni", &use_geni, sizeof(use_geni));
++	PE_parse_boot_argn("synaptics_v1", &tcm_v1, sizeof(tcm_v1));
+ 	PE_parse_boot_argn("synaptics_spi_hz", &spi_hz, sizeof(spi_hz));
+ 	if (spi_hz < 1000000 || spi_hz > 10000000) {
+ 		printf("synaptics: invalid synaptics_spi_hz=%u (allowed 1..10 MHz)\n", spi_hz);
+diff --git a/tools/boards.py b/tools/boards.py
+index 8d886878..dd3b375a 100755
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -147,7 +147,8 @@ BOARD_SCHEMA = {
+     'touch': {'serial_engine': (int, True), 'clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True),
+               'bus_pins': ([int], True),
+               'interrupt': (int, True), 'reset': (int, False), 'io_supply': (str, False), 'analog_supply': (str, False),
+-              'analog_enable': (int, False), 'vendor_pins': ([int], False), 'coordinates': ([int], False),
++              'analog_enable': (int, False), 'analog_pmic': (int, False), 'vendor_pins': ([int], False),
++              'coordinates': ([int], False),
+               'novatek_registers': ([int], False)},
+     # a touch controller on two of the SoC's pins as I2C (drivers/input/ft5x06.c): nothing of a serial engine's
+     'touch_i2c': {'sda': (int, True), 'scl': (int, True), 'interrupt': (int, True), 'reset': (int, True),
+@@ -254,7 +255,9 @@ TOUCH_FEATURE_OF = {'goodix': '"touch-goodix"', 'focaltech': '"touch-ft3658u"',
+ # ... and what a controller's driver uses of [touch] beyond what every one needs
+ TOUCH_NEEDS = {'touch-goodix': ('reset', 'io_supply', 'analog_enable', 'vendor_pins', 'coordinates'),
+                'touch-ft3658u': ('reset', 'io_supply', 'analog_supply'),
+-               'touch-synaptics': ('reset', 'analog_supply', 'analog_enable')}
++               'touch-synaptics': ('reset',)}
++# (touch-synaptics is powered by any of io_supply, analog_supply, analog_enable and analog_pmic: asked of it below)
++POWER_NEEDS = ('io_supply', 'analog_supply', 'analog_enable', 'analog_pmic')
+ # the touch controllers' drivers, each a feature: a board has one controller, and lists the one to begin with (board/
+ # drivers.c starts it, and goes on to the others on SPI when nobody answers)
+ TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-spi', 'touch-synaptics', 'touch-ft5x06')
+@@ -359,6 +362,8 @@ def feature_needs(feature, board, soc):
+     touch = board.get('touch')
+     if isinstance(touch, dict) and any(key not in touch for key in TOUCH_NEEDS.get(feature, ())):
+         needs.append(' and '.join(key for key in TOUCH_NEEDS[feature] if key not in touch) + ' in [touch] of the board file')
++    if feature == 'touch-synaptics' and isinstance(touch, dict) and not any(key in touch for key in POWER_NEEDS):
++        needs.append('one of ' + ', '.join(POWER_NEEDS) + ' in [touch] of the board file: how the controller is powered')
+     wired = board.get('touch_i2c')
+     if feature == 'touch-ft5x06' and isinstance(wired, dict) and ('io_supply' in wired or 'analog_supply' in wired) and \
+             'rpmh' not in soc:
+@@ -764,20 +769,32 @@ def load(problems=None):
+                 problems.add(f'{rel} [touch]', 'bus_pins are four, vendor_pins two; every pin is a different pin of the SoC, 0 to 255')
+             if 'coordinates' in touch and (len(touch['coordinates']) != 2 or 0 in touch['coordinates']):
+                 problems.add(f'{rel} [touch]', 'coordinates are the largest x and y the controller reports: two numbers, not 0')
++            if 'analog_pmic' in touch and not 0 < touch['analog_pmic'] <= 0xfff:
++                problems.add(f'{rel} [touch]', 'analog_pmic is the PMIC GPIO peripheral that switches the analog supply on: '
++                              'SPMI slave << 8 | the peripheral\'s high byte')
+             if 'novatek_registers' in touch and (len(touch['novatek_registers']) != 2 or
+                                                  any(not 0 < at < 1 << 23 for at in touch['novatek_registers'])):
+                 problems.add(f'{rel} [touch]', 'novatek_registers are two addresses in the controller, under 0x800000: the tree\'s '
+                              'novatek,swrst-n8-addr and novatek,spi-rd-fast-addr')
+-            if not 0 < touch['vote_register'] < 0x100000 or touch['vote_register'] & 3:
+-                problems.add(f'{rel} [touch]', 'vote_register is an offset in the clock controller: a register\'s, not 0')
+-            # (the drivers map 0x100000 of the clock controller; the engine's clock has its rate registers up to 0xbc after it)
+-            if len(touch['clocks']) != 3 or any(not 0 < offset < 0x100000 for offset in touch['clocks']) or \
+-                    len(set(touch['clocks'])) != 3 or touch['clocks'][2] > 0x100000 - 0xc0:
+-                problems.add(f'{rel} [touch]', 'clocks are three different offsets in the clock controller: the two bus clocks, the engine\'s own')
+-            if len(touch['votes']) != 5 or any(not 0 <= bit <= 31 for bit in touch['votes']) or len(set(touch['votes'])) != 5:
+-                problems.add(f'{rel} [touch]', 'votes are five different bits of the vote register, 0 to 31')
+-            if touch['serial_engine'] == 0 or touch['serial_engine'] & 0xfff:
+-                problems.add(f'{rel} [touch]', 'serial_engine is where the engine\'s registers are: a page\'s address, not 0')
++            if touch['serial_engine'] == 0:
++                # (GPIO SPI alone -- touch-synaptics on a phone whose engine wants firmware this VM cannot give it: no clock
++                # is voted, so the three are 0; and the features that need the engine are not for such a board)
++                if touch['vote_register'] or any(touch['clocks']) or any(touch['votes']):
++                    problems.add(f'{rel} [touch]', 'serial_engine 0 is GPIO SPI alone: clocks, vote_register and votes are 0 then')
++                if any(feature in data.get('features', []) for feature in ('touch-goodix', 'touch-ft3658u', 'touch-spi')):
++                    problems.add(rel, 'touch-goodix, touch-ft3658u and touch-spi need the serial engine: serial_engine 0 is GPIO SPI '
++                                    'alone, for touch-synaptics')
++            else:
++                if not 0 < touch['vote_register'] < 0x100000 or touch['vote_register'] & 3:
++                    problems.add(f'{rel} [touch]', 'vote_register is an offset in the clock controller: a register\'s, not 0')
++                # (the drivers map 0x100000 of the clock controller; the engine's clock has its rate registers up to 0xbc after it)
++                if len(touch['clocks']) != 3 or any(not 0 < offset < 0x100000 for offset in touch['clocks']) or \
++                        len(set(touch['clocks'])) != 3 or touch['clocks'][2] > 0x100000 - 0xc0:
++                    problems.add(f'{rel} [touch]', 'clocks are three different offsets in the clock controller: the two bus clocks, the engine\'s own')
++                if len(touch['votes']) != 5 or any(not 0 <= bit <= 31 for bit in touch['votes']) or len(set(touch['votes'])) != 5:
++                    problems.add(f'{rel} [touch]', 'votes are five different bits of the vote register, 0 to 31')
++                if touch['serial_engine'] == 0 or touch['serial_engine'] & 0xfff:
++                    problems.add(f'{rel} [touch]', 'serial_engine is where the engine\'s registers are: a page\'s address')
+         wired = data.get('touch_i2c')
+         if wired is not None:
+             wires = [wired[key] for key in ('sda', 'scl', 'interrupt', 'reset')] + \
+@@ -1183,7 +1200,8 @@ def table_text(socs, boards):
+                 f'\t\t\t.vote_register = {touch["vote_register"]:#x}, .vote = {{ {", ".join(str(bit) for bit in touch["votes"])} }},',
+                 f'\t\t\t.data_in = {pins[0]}, .data_out = {pins[1]}, .clock = {pins[2]}, .chip_select = {pins[3]},',
+                 f'\t\t\t.interrupt = {touch["interrupt"]}, .reset = {touch.get("reset", -1)},',
+-                f'\t\t\t.analog_enable = {touch.get("analog_enable", -1)}, .vendor_pin = {{ {straps[0]}, {straps[1]} }},',
++                f'\t\t\t.analog_enable = {touch.get("analog_enable", -1)}, .analog_pmic = {touch.get("analog_pmic", 0):#06x},',
++                f'\t\t\t.vendor_pin = {{ {straps[0]}, {straps[1]} }},',
+             ] + ([f'\t\t\t{supplies},'] if supplies else []) + [
+                 f'\t\t\t.max_x = {touch.get("coordinates", [0, 0])[0]}, .max_y = {touch.get("coordinates", [0, 0])[1]},',
+             ] + ([f'\t\t\t.novatek_register = {{ {novatek[0]:#x}, {novatek[1]:#x} }},'] if novatek else []) + [
+@@ -1681,7 +1699,7 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
+     wired = board.get('touch', {})
+     if 'interrupt' in wired:
+         keys = [key for key in ('serial_engine', 'bus_pins', 'interrupt', 'reset', 'io_supply', 'analog_supply', 'analog_enable',
+-                                'coordinates', 'novatek_registers') if key in wired]
++                                'analog_pmic', 'coordinates', 'novatek_registers') if key in wired]
+         makers, engine = wired.get('makers', []), wired.get('serial_engine')
+         # a wrapper's engines are 0x4000 apart, from a multiple of 0x40000 on
+         ask = f'tools/qupclocks.py gcc-SOC.c WRAPPER {engine % 0x40000 // 0x4000}' if engine else 'tools/qupclocks.py'
