@@ -153,6 +153,13 @@ IOS=../ios27 BENCH_SECS=900 ./bench run    # iOS 27.2: a plain run, the board's 
 ./bench reboot                    # back in Android
 ```
 
+The kernel's message buffer is a ring -- of about two minutes with the defconfig's `systrace=1`, of three or four with
+`systrace=0`; it is the volume of the other lines that decides -- and the display driver's first lines (its panel scan among them)
+are said at the kernel's own start, half a minute before the first frame: the log of a run that reaches the lock screen has lost
+them, unless `keep_words=panel,refresh` is among the boot arguments (`BENCH_CMDLINE`: every line with one of the words is kept apart
+from the ring, and is in the log's "kept lines" part).  `display_probe=1` (a look at the panel's timing and the display controller's
+pipes for a person) stops this phone's boot thread on the way: not for a run that is to come up.
+
 A defconfig's arguments replace the board's of the same name (`BENCH_DEFCONFIG=NAME`): `phone_first` is one core and every
 part off, what the first boots were made with; `BENCH_CMDLINE="cpus=8 touchscreen=-1"` then names what a run is to have
 (`touchscreen=-1`: the controller brought up and its reports logged, nothing posted to Darwin -- the bring-up look).
@@ -166,13 +173,15 @@ means to send the resident image again from its record; where it says it did not
 `./bench recording OUT.mp4 --frames DIR` brings them back (a third of the panel's resolution; `--frames` wants no ffmpeg).
 Sessions of that kind longer than about five minutes have reset the phone (README, Boot).
 
-What the log says when all is well, in its order: `board: dodge (OnePlus 13, sm8750): touch-synaptics`, `synaptics: regulator
-ldob4 at 0x40800: 1800 mV`, `synaptics: identify: TouchComm version byte 0x1, mode 1 (application), part "S3910PA0B0-15.2."`,
+What the log says when all is well, in its order: `board: dodge (OnePlus 13, sm8750): display-scan touch-synaptics`,
+`backlight: dcs: DSI controller at 0xae94000: version 2.9 (0x20090000), ctrl 0x1f5 (on, command)`, `backlight: dcs: the panel's
+brightness is ours: 1 to 4094, 2 bytes MSB first, command mode`, `synaptics: regulator ldob4 at 0x40800: 1800 mV`, `synaptics: identify: TouchComm version byte 0x1, mode 1 (application), part "S3910PA0B0-15.2."`,
 `synaptics: touchscreen ready, 14399x31679, ten contacts; polling IRQ gpio162 at 125 Hz`, `=== init: process 1, started as
 /darwin/sbin/init ===`, `=== 35 checks, 0 failed ===`, `$ exec /sbin/launchd.darwin`, `Darwin Bootstrapper Version 7.0.0` (iOS 27.2's launchd), the boot tasks,
 `Returned from calling the FIPS_POST function in the corecrypto.dylib: result = true`, `(boot) <Notice>: Early boot complete.
-Continuing system boot.`, `exec: SpringBoard gets DYLD_INSERT_LIBRARIES=...`, `exec: backboardd gets ...`,
-`MiniIOMobileFramebuffer: opened by backboardd`, then its frames: `fps: ... 60.0 a second while moving` -- the lock screen,
+Continuing system boot.`, `exec: SpringBoard gets DYLD_INSERT_LIBRARIES=...`, `exec: backboardd gets ...`, `darwin-brightness: backboardd: BrightnessSystemClient:
+setProperty:forKey: ours`, `MiniIOMobileFramebuffer: opened by backboardd`, `MiniIOMobileFramebuffer: panel scan: a refresh every 16556 us,
+read out in 6864 us`, then its frames: `fps: ... 60.0 a second while moving` -- the lock screen,
 drawn on the processor (no GPU driver on this branch yet).  `launchd_unsecure_cache=1` (in `boot { }` of `board.dts`) is
 what lets launchd take the jobs of the system image without Apple's signature and AMFI: without it its boot task
 `launchd_cache_loader` aborts ("Unable to find AMFI") and launchd panics.

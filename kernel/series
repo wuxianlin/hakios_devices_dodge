@@ -2,3 +2,4 @@
 0001-mkboot-boot-image-header-version-4.patch
 0002-loader-core-mpidrs.patch
 0003-touch-synaptics-the-s3910s-wiring-and-protocol.patch
+0004-display-the-display-clock-controllers-registers-mapped-whole.patch

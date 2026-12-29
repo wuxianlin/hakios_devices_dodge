@@ -1,0 +1,28 @@
+diff --git a/drivers/video/backlight.c b/drivers/video/backlight.c
+index f1a76865..23c9d812 100644
+--- a/drivers/video/backlight.c
++++ b/drivers/video/backlight.c
+@@ -317,7 +317,8 @@ dcs_start(void)
+ 	uint32_t version, control;
+ 
+ 	gcc = ml_io_map(profile.gcc, 0x80000);
+-	dispcc = ml_io_map(profile.dispcc, 0x4000);
++	dispcc = ml_io_map(profile.dispcc, 0x10000);   /* (the SM8750's: the power switch at 0x9000, the clocks at 0x8004 and
++	                                                 * on -- past 0x4000; a smaller mapping read the next one) */
+ 	dsi = ml_io_map(profile.dsi, DSI_SIZE);
+ 	if (!dsi_reachable(mode >= 2)) {
+ 		say("backlight: dcs: the display block is off or its registers have no clock%s: nothing done\n",
+diff --git a/drivers/video/display_scan.c b/drivers/video/display_scan.c
+index 12046b1f..c2433763 100644
+--- a/drivers/video/display_scan.c
++++ b/drivers/video/display_scan.c
+@@ -38,7 +38,8 @@ DARWIN_DEFINE_SAY(true)
+ /* ---- where it is --------------------------------------------------------------------------------------- */
+ 
+ static struct block gcc = { "gcc", 0, 0x200000 };                       /* soc: clocks { } gcc */
+-static struct block dispcc = { "dispcc", 0, 0x4000 };                   /* soc: clocks { } dispcc */
++static struct block dispcc = { "dispcc", 0, 0x10000 };                  /* soc: clocks { } dispcc: to the power switch (0x9000 on the
++                                                                         * SM8750: past 0x4000) */
+ static struct block disp_intf;                                          /* the interface the panel hangs on */
+ #define GCC_DISP_AHB_CBCR       (darwin_board()->clocks.gcc_disp_ahb_cbcr)      /* gcc_disp_ahb_clk */
+ /*

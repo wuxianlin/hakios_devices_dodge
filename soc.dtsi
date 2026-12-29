@@ -12,9 +12,12 @@
 	clocks {
 		gcc = <0x00100000>;             // clock-controller@100000 (qcom,sun-gcc); the only key of this section
 		                                // that the part drivers need
-		gcc-disp-ahb-cbcr = <0x0>;     // none on this SoC: the stock gcc-sun.c has no gcc_disp_ahb_clk branch (the
-		                                // phone's own clock tree lists the clock as measure_only); the display's
-		                                // AHB clock is the display controller's own, dispcc-mdss-ahb-cbcr below
+		gcc-disp-ahb-cbcr = <0x27004>; // gcc_disp_ahb_clk's CBCR, where mainline Linux's gcc-sm8750.c has it (the
+		                                // stock gcc-sun.c has no such branch, and the port on the main kernel's tree
+		                                // had 0 here, "none on this SoC"; on this phone the register reads
+		                                // 0x88000003, the clock on). The kernel's backlight and display scan read it
+		                                // first, and with 0 stopped at "the display block is off or its registers
+		                                // have no clock"
 		dispcc = <0x0af00000>;          // clock-controller@af00000 (qcom,sun-dispcc)
 		dispcc-mdss-gdscr = <0x9000>;   // disp_cc_mdss_core_gdsc: its .gdscr (the stock dispcc-sun.c)
 		dispcc-mdss-ahb-cbcr = <0x80b0>; // disp_cc_mdss_ahb_clk: its .halt_reg (the stock dispcc-sun.c)
