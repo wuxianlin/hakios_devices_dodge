@@ -10,7 +10,8 @@
 	// A feature is listed once its driver has been seen to work on this board
 	// (Documentation/porting.md goes through them in the order to try); each is started only with its
 	// boot argument, most with a level that only looks.
-	features = "touch-synaptics", "display-scan", "buttons-pmic", "bluetooth-wcn-uart", "wifi-wcn7850";
+	features = "touch-synaptics", "display-scan", "buttons-pmic", "bluetooth-wcn-uart", "wifi-wcn7850", "adsp",
+	           "speaker-aw88261";
 
 	// The panel: qcom,mdss_dsi_panel_AA569_P_3_A0019_dsc_cmd ("AA569 P 3 A0019 dsc cmd mode panel")
 	backlight {
@@ -117,6 +118,46 @@
 		// is downloaded, or is told by boot-arg wifi_rev=10 (2026-11-27).
 	};
 
+	// The audio DSP and the speakers' amplifiers, for the features "adsp" and "speaker-aw88261" (drivers/soc/adsp.c,
+	// drivers/sound/).
+	adsp {
+		firmware = "fw";             // the small image's directory with this phone's adsp.mdt and adsp.bNN, and
+		                              // adsp_dtb.mdt (tools/ios-build.sh takes them from fw-audio beside it)
+		memory = <0x9ee00000>;       // adspslpi_region@9ee00000: the DSP's reserved memory
+		memory-size = <0x05080000>;  // ... and its size
+		// This SoC has the DSP read a device tree of its own first: a second signed image, adsp_dtb.mdt and
+		// adsp_dtb.b01, in a reserved memory of its own, which TrustZone starts (image 36) before the DSP's image
+		// (remoteproc-adsp@03000000: firmware-name "adsp.mdt", "adsp_dtb.mdt"; memory-region's second entry)
+		dtb-memory = <0x9ed80000>;   // q6_adsp_dtb_region@9ed80000
+		dtb-memory-size = <0x80000>;
+		dtb-pas = <36>;               // not in the tree: Linux's dtb_pas_id of this family (qcom_q6v5_pas.c)
+		// This DSP's audio services are AudioReach's, not APR's: the tree has no qcom,apr, but qcom,gpr on the channel
+		// adsp_apps with qcom,q6apm under it, and the DSP opens adsp_apps, never apr_audio_svc
+		audio = "apm";
+		// What Android's own audio asks of this DSP, which speaks AudioReach, before any graph (the eighth patch of kernel/series): its modules registered by its own data -- the MODM chunk of its ODM ACDB (/odm/etc/acdbdata/
+		// acdb_cal.acdb at 0x38468e: three modules for the ADSP, nlc_bgth_v1_5.so, capi_v3_oprec.so and libktveffect.so),
+		// fw-audio/amdb_reg.bin --, and its two first asks of the resource manager, word for word as they were caught on the wire
+		amdb = "amdb_reg.bin";
+		prm-asks = <0 0 0 0x14 2 0x08001a6e 4 0 1
+		            0 0 0 0x14 2 0x08001032 4 0 2>;
+	};
+	speaker {
+		sda = <72>;
+		scl = <73>;
+		addresses = <0x34 0x35>;              // in the order of Android's sound-channel: 0, then 1
+		sound-pins = <121 123 122 124>;       // i2s1_sck, i2s1_ws, i2s1_data0, i2s1_data1
+		sound-function = <1>;                 // each pin's LOCAL function index for its i2s1 role (1), not the global
+		                                      // enum's (51 and so: that overflowed the cfg's four bits)
+		sound-outputs = <0 0 0 0>;            // the engine drives the pins: none is an output of the GPIO kind, as
+		                                      // Android's active state has them
+		chip = <0x2308>;                      // AW88230
+		enables = <76 77>;                    // SD_N, active high
+		resets = <2 164>;                     // the 0x34 one's (an EGPIO) and the 0x35 one's
+		egpios = <2>;                         // gpio2 is the audio island's until its cfg bit 12 claims it for this side
+		playing = <0x7240 0xc040>;            // registers 0x04 and 0x05 as Android had them while it played
+		tolerate-missing;                     // the one at 0x34 answers some writes and refuses others: its brother plays alone
+		clock-with-samples;                   // the I2S bit clock comes with the DSP's first samples, not with the port's start
+	};
 	// The loader under this phone's UEFI, which tells boards apart by the framebuffer the firmware reports.
 	loader {
 		fb-base = <0xfc800000>;      // what it printed on this phone: "display 1440 x 3168 at fc800000"
@@ -138,7 +179,7 @@
 		fastboot-product = "sun";    // what `fastboot getvar product` answers in its bootloader
 		cpus = <8>;
 		bootargs = "backlight=2", "launchd_unsecure_cache=1", "touchscreen=1", "synaptics_v1=1", "buttons=1", "bt=2",
-			"bt_retry=2", "pcie_step=15", "wifi_lx=2", "wifi_station=1", "bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
+			"bt_retry=2", "pcie_step=15", "wifi_lx=2", "wifi_station=1", "adsp=1", "sound=4", "bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
 		                 // (touchscreen=1); the touch controller speaks TouchComm version 1 as the
 		                 // S3910 frames it (the third patch of kernel/series); the keys are read and
 		                 // posted (buttons=1); Bluetooth's controller is powered, identified, given its
@@ -149,7 +190,11 @@
 		                 // its firmware over MHI, the exchange before its driver, the driver itself),
 		                 // its driver writes the chip's registers for real (wifi_lx=2), and the
 		                 // station the driver offers the kernel joins the network of the small
-		                 // image's fw/network as the kernel starts (wifi_station=1); iOS's launchd takes
+		                 // image's fw/network as the kernel starts (wifi_station=1); the audio DSP is brought
+		                 // up beside the system's start -- its device tree's image, then its own, GLINK, and
+		                 // AudioReach's audio services over GPR (adsp=1) --, and what Darwin plays goes
+		                 // through a graph of the kernel's own to the speakers for the whole run (sound=4);
+		                 // iOS's launchd takes
 		                 // its jobs from the cache the system image carries without the .sig and AMFI
 		                 // (its boot task launchd_cache_loader: without the argument it aborts, "Unable
 		                 // to find AMFI", and launchd panics); and the kernel starts on the last prime

@@ -1,0 +1,3221 @@
+diff --git a/drivers/soc/adsp.c b/drivers/soc/adsp.c
+--- a/drivers/soc/adsp.c
++++ b/drivers/soc/adsp.c
+@@ -51,11 +51,19 @@
+  *  10  talks   QRTR on that channel: hello both ways, and the services the DSP tells of, written
+  *              down for adsp_listen seconds (default 3)
+  *  11  talks   APR, on the channel apr_audio_svc that the DSP opens and we answer as well: whether
+- *              the audio services are up, and which there are (see step_apr())
++ *              the audio services are up, and which there are (see step_apr()); on a DSP whose audio
++ *              services are AudioReach's (the board's adsp { } audio = "apm") GPR, on the channel
++ *              adsp_apps: the manager asked whether the framework is up, and what the phone's own
++ *              audio asks before any graph (see step_apm())
++ *
++ * Some SoCs (the SM8750) have the DSP read a device tree of its own first: a second signed image, adsp_dtb.mdt and adsp_dtb.bNN, in
++ * a reserved memory of its own, which TrustZone takes (image 36) and authenticates before the DSP's own image (image 1) is even given
++ * its place; the board's adsp { } dtb-memory says whether there is one.
+  *
+  * Once everything is up with adsp=1, the sound's path takes over (drivers/sound/sound.c, boot-arg sound=N):
+  * darwin_adsp_apr() is how it speaks to the audio services (any service, port and token; what
+- * nobody waits for goes to its handler of events), and it is stopped before the DSP is.
++ * nobody waits for goes to its handler of events), darwin_adsp_gpr() how on a DSP that speaks
++ * AudioReach (a command to any of its ports), and it is stopped before the DSP is.
+  *
+  * What is started is stopped: when the steps are over (unless adsp_keep=1, and then when the run
+  * ends), and on a panic's way back to the loader. The DSP is asked first (bit 0 of our entry
+@@ -64,7 +72,8 @@
+  * before this one is started; one that was shut down without having said it stopped is not
+  * started again unless adsp_again=1 (the Wi-Fi DSP reset the phone, twice, when that was tried).
+  *
+- * More boot-args: adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after
++ * More boot-args: adsp_loud=1 (with adsp=1, the steps said to the loader's log as well, not to the
++ * kernel's own alone), adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after
+  * each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S
+  * (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back
+  * to the loader when the steps are over).
+@@ -78,6 +87,7 @@
+  * Linux (see drivers/net/wifi.c for the files).
+  */
+ #include <kern/clock.h>
++#include <kern/kalloc.h>
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+@@ -102,6 +112,7 @@
+ #include "time.h"
+ #include "text.h"
+ #include "mdt_loader.h"
++#include "firmware.h"              /* darwin_firmware_read(): the files of fw/ for the sound and for the DSP's own asks */
+ 
+ /* What the Wi-Fi's DSP and this one both use (drivers/net/wifi.c). */
+ 
+@@ -179,6 +190,25 @@ step_survey(void)
+ 	    smem_item(ITEM_SMP2P_OURS, &size) ? "there" : "not there", smem_item(478, &size) ? "there" : "NOT THERE",
+ 	    smem_item(479, &size) ? "there" : "NOT THERE", smem_item(480, &size) ? "there" : "not there (the DSP makes it)");
+ 	show_crash_reason();
++	/*
++	 * (2026-11-25, the OnePlus 13) A read of IPCC while the controller of bluetooth { } is on its ROM -- powered, its
++	 * firmware not taken yet -- and it never answers its UART again: powered afresh it stays silent, a second after its
++	 * supplies changes nothing, and it makes no difference whether the controller was powered before the read or after.
++	 * Its firmware taken, the same read leaves it answering.  So the first access to IPCC waits for that controller to
++	 * be past its ROM (darwin_bt_uart_on_rom(), drivers/bluetooth/bt_uart.c): its patch takes half a minute on the UART; a
++	 * minute and a half at most; nothing at all with bt=0.
++	 */
++	if (!leaving) {
++		uint32_t waited;
++
++		for (waited = 0; waited < 90000 && darwin_bt_uart_on_rom(); waited++) {
++			sleep_ms(1);
++		}
++		if (waited != 0) {
++			step_say("waited %u ms for the Bluetooth's controller to be past its ROM%s\n", waited,
++			    darwin_bt_uart_on_rom() ? " -- it still is" : "");
++		}
++	}
+ 	need(&ipcc);
+ 	step_say("the doorbells say %#x\n", rd(ipcc.base + IPCC_RECEIVED));
+ 	return darwin_soc_smem_partition(SMEM_US, REMOTE_HOST, &size, &size) != 0;
+@@ -191,6 +221,13 @@ step_survey(void)
+ static uint32_t adsp_memory, adsp_memory_size;  /* the board's adsp { } memory and memory_size */
+ static const char *adsp_firmware = "fw";        /* ... and its firmware directory */
+ static uint32_t charge_counter_divisor = 1;     /* ... and what its battery manager counts charge in */
++static uint32_t dtb_memory, dtb_memory_size, dtb_pas;    /* the board's adsp { } dtb-memory, dtb-memory-size and dtb-pas: the device
++                                                         * tree's image; 0 in dtb-pas: there is none */
++static bool audio_reach;               /* the board's adsp { } audio = "apm": the audio services are AudioReach's, over GPR */
++static const char *amdb_file;          /* adsp { } amdb: the phone's own module registration, in fw/; NULL: none */
++static uint32_t prm_asks[36];          /* adsp { } prm-asks: what its own audio asks of the resource manager first */
++static uint8_t prm_ask_count;
++static void apm_before_any_graph(void);
+ #define PAS_ADSP                1               /* dt: qcom,pas-id */
+ 
+ /*
+@@ -199,12 +236,32 @@ static uint32_t charge_counter_divisor = 1;     /* ... and what its battery mana
+  */
+ static struct darwin_mdt_image image = { .who = "adsp", .what = "the audio DSP", .say = say, .loud = tell, .trustzone = scm, .pas = PAS_ADSP };
+ 
++/*
++ * The images TrustZone is asked about, in the order it takes them.  image is the DSP's own.  Some SoCs (the SM8750) have the DSP read a
++ * device tree of its own first: a second signed image, adsp_dtb.mdt and adsp_dtb.bNN, in a reserved memory of its own, which TrustZone
++ * takes (dtb-pas: Linux's qcom_q6v5_pas.c's dtb_pas_id, 36 there) and authenticates BEFORE the DSP's own is given its header or its
++ * place -- as Android's own kernel has it at every start (adsp_start(): "authenticate dtb image and release reset", then the DSP's
++ * image initialized, loaded and authenticated), and as the port on the common kernel's tree saw TrustZone take it on the OnePlus 13
++ * (2026-11).  The board says whether there is one (adsp { } dtb-memory); without it the DSP's is the only image, as before.
++ */
++static struct darwin_mdt_image dtb = { .who = "adsp", .what = "the audio DSP's device tree", .say = say, .loud = tell, .trustzone = scm,
++	                                   .pas = 0 };
++
+ static bool
+ step_firmware(void)
+ {
+ 	announce("find the audio DSP's image in the small image or on the root, and check it against its own header");
+ 	image.memory = ADSP_MEMORY;
+ 	image.memory_size = ADSP_MEMORY_SIZE;
++	if (dtb_pas != 0) {
++		announce("find the image of the audio DSP's device tree likewise, and check it against its own header");
++		dtb.memory = dtb_memory;
++		dtb.memory_size = dtb_memory_size;
++		dtb.pas = dtb_pas;
++		if (!darwin_mdt_read(&dtb, adsp_firmware, "adsp_dtb")) {
++			return false;
++		}
++	}
+ 	return darwin_mdt_read(&image, adsp_firmware, "adsp");
+ }
+ 
+@@ -245,6 +302,13 @@ dsp_shutdown(const char *why)
+ 	if (!remote_stop(&image)) {
+ 		return false;
+ 	}
++	if (dtb.introduced) {
++		/* the device tree's image, TrustZone's since it took its header: shut down after the DSP, as Android's own kernel does */
++		step_did("TrustZone asked to forget the device tree's image (image %u)", dtb.pas);
++		if (!darwin_mdt_stop(&dtb)) {
++			return false;
++		}
++	}
+ 	rails_give_back();
+ 	return true;
+ }
+@@ -274,6 +338,12 @@ step_header(void)
+ 		step_say("the DSP has left nothing in the shared memory: it has not run since the phone was started\n");
+ 	}
+ 
++	if (dtb.segments != 0) {
++		/* (the device tree's image goes first: TrustZone takes its header and its place now; the DSP's own only once that one is
++		 * authenticated, in step 7) */
++		announce("hand the device tree's image's header to TrustZone to check its signature, in a page of ours, and tell it where it will be");
++		return darwin_mdt_introduce(&dtb);
++	}
+ 	announce("hand the image's header to TrustZone to check its signature, in a page of ours, and tell it where the image will be");
+ 	return darwin_mdt_introduce(&image);
+ }
+@@ -285,6 +355,13 @@ step_image(void)
+ {
+ 	bool placed;
+ 
++	if (dtb.segments != 0) {
++		announce("put the device tree's image's segments into its memory, and read them back");
++		step_did("wrote the device tree's image at %#x", dtb.memory);
++		placed = darwin_mdt_place(&dtb);
++		darwin_mdt_release_files(&dtb);     /* (it is in its memory now: what was read of the root, given back) */
++		return placed;
++	}
+ 	if (image.segments == 0) {
+ 		return false;
+ 	}
+@@ -329,7 +406,9 @@ step_start(void)
+ 	uint32_t wait_seconds = 10;
+ 	bool had, up, spoke;
+ 
+-	if (!image.placed) {
++	if (dtb.placed) {
++		/* (the DSP's own image is given its place here, after the device tree's is authenticated: not in step 5) */
++	} else if (!image.placed) {
+ 		step_say("the image is not in place\n");
+ 		return false;
+ 	}
+@@ -339,9 +418,39 @@ step_start(void)
+ 	    "loaded, and ask TrustZone to authenticate the image and let the DSP out of reset");
+ 	remote_listen();
+ 	lck_mtx_lock(&dsp_lock);
+-	up = (rails_asked = rails(384)) && remote_start(&image, &started);
+-	if (!up) {
+-		rails_give_back();
++	rails_asked = rails(384);
++	if (!rails_asked) {
++		lck_mtx_unlock(&dsp_lock);
++		return false;
++	}
++	if (dtb.placed) {
++		/*
++		 * The device tree's image goes first: the always-on processor told of the image, then TrustZone asked to authenticate it and let
++		 * it out of reset (image 36); the DSP's own header and place are given only then, as Android's own kernel has it at every start
++		 * (qcom_q6v5_pas.c, adsp_start(): "authenticate dtb image and release reset", then the DSP's image initialized, loaded and
++		 * authenticated).
++		 */
++		announce("ask TrustZone to authenticate the audio DSP's device tree and let it out of reset");
++		up = mailbox_send("{class: image, res: load_state, name: adsp, val: on}") && darwin_mdt_start(&dtb);
++		if (up) {
++			announce("hand the DSP's own image's header to TrustZone, and put the image in its memory");
++			up = darwin_mdt_introduce(&image) && darwin_mdt_place(&image);
++			darwin_mdt_release_files(&image);
++		}
++		if (up) {
++			dsp_started = darwin_mdt_start(&image);
++			up = dsp_started;
++		}
++		doorbell.since = started = now_us();
++		if (!up) {
++			mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
++			rails_give_back();
++		}
++	} else {
++		up = remote_start(&image, &started);
++		if (!up) {
++			rails_give_back();
++		}
+ 	}
+ 	lck_mtx_unlock(&dsp_lock);
+ 	if (!up) {
+@@ -445,6 +554,8 @@ static struct {
+ 	bool there;                     /* (written and read with __atomic_*: set after the rest) */
+ } apr_answer;
+ static uint32_t apr_in, apr_out, apr_next_token = 1;
++static uint32_t gpr_in, gpr_out;         /* AudioReach's, over GPR (below) */
++static void gpr_input(const uint8_t *data, uint32_t length);
+ static bool audio_up;                   /* the core service has said that the audio services are up (step 11) */
+ static uint32_t apr_waited_for;         /* the token a question waits for the answer to; 0: none */
+ static darwin_apr_events_t apr_events; /* the sound's (drivers/sound/sound.c): what nobody waits for */
+@@ -606,6 +717,428 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length,
+ 	return darwin_adsp_apr(service, 0, 0, opcode, payload, length, ms, NULL);
+ }
+ 
++/* ---- GPR: AudioReach's audio services, on the channel adsp_apps --------------------------------------------- */
++
++/*
++ * The audio services of the DSPs of the newer audio (the board's adsp { } audio = "apm") are AudioReach's: the Sound
++ * Packet Framework's, spoken to through the Generic Packet Router on the channel "adsp_apps" (the vendor's qcom,gpr node;
++ * Linux's drivers/soc/qcom/apr.c carries its packets), in a header of six words.  Whether they are up is asked of their
++ * manager, APM -- AVCS_CMD_ADSP_EVENT_GET_STATE's counterpart, APM_CMD_GET_SPF_STATE, answered with 1 once the framework
++ * is loaded -- as the main kernel's port asked on the SM8750, and the port on the common kernel's tree on the OnePlus 13
++ * (2026-11: its two speakers play through a graph of these services).
++ */
++struct gpr_header {
++	uint32_t packet;               /* the whole packet's length in [23:8], the header's in words of four in [7:4], 0 in [3:0] */
++	uint32_t domains;              /* the sender's in [15:8], the receiver's in [7:0]: 3 ours, 2 the DSP's */
++	uint32_t source_port, dest_port;
++	uint32_t token;
++	uint32_t opcode;
++};
++#define GPR_PACKET(length, header)    (((uint32_t)(length) << 8) | ((uint32_t)(header) / 4 << 4))
++#define GPR_DOMAINS(to)               (3u << 8 | (to))          /* from ours (3) to the DSP's (2) */
++#define GPR_PORT_APM                  1        /* the manager's port, and ours for it */
++#define APM_CMD_GET_SPF_STATE         0x01001021u
++#define APM_CMD_RSP_GET_SPF_STATE     0x02001007u
++#define GPR_BASIC_RSP_RESULT          0x02001005u
++
++static struct {
++	uint32_t token;                /* the question being waited for; 0: none (read from the link's thread) */
++	uint32_t state, error;         /* the answer: the framework's state, or the command's error */
++	bool there;                    /* (written and read with __atomic_*: set after the rest) */
++} gpr_answer;
++static uint32_t gpr_next_token = 1;
++static LCK_MTX_DECLARE(gpr_lock, &adsp_lock_group);       /* one question at a time */
++
++static void gpr_command_input(const struct gpr_header *header, const uint8_t *payload, uint32_t length);
++
++/* A packet of the DSP's audio services. From the link's thread. */
++static void
++gpr_input(const uint8_t *data, uint32_t length)
++{
++	struct gpr_header header;
++	uint32_t words[2] = { 0 }, header_length, payload;
++
++	if (length < sizeof(header)) {
++		printf("adsp: gpr: %u bytes, no GPR packet\n", length);
++		return;
++	}
++	memcpy(&header, data, sizeof(header));
++	header_length = ((header.packet >> 4) & 0xf) * 4;
++	if (header_length < sizeof(header) || header_length > length || (header.packet >> 8) != length) {
++		printf("adsp: gpr: a header of %u bytes in a packet of %u that says it is %u: dropped\n", header_length, length,
++		    header.packet >> 8);
++		return;
++	}
++	payload = length - header_length;
++	gpr_in++;
++	memcpy(words, data + header_length, payload < sizeof(words) ? payload : sizeof(words));
++	if (gpr_in <= 40) {
++		printf("adsp: gpr: < from port %u of domain %u to port %u of domain %u: opcode %#x, token %u, %u bytes: %#x %#x\n",
++		    header.source_port, header.domains >> 8 & 0xff, header.dest_port, header.domains & 0xff, header.opcode, header.token,
++		    payload, words[0], words[1]);
++	}
++	/* (kept only as the first answer to the question waited for) */
++	if (header.token != 0 && header.token == __atomic_load_n(&gpr_answer.token, __ATOMIC_ACQUIRE) &&
++	    !__atomic_load_n(&gpr_answer.there, __ATOMIC_ACQUIRE)) {
++		gpr_answer.state = 0;
++		gpr_answer.error = 0;
++		if (header.opcode == APM_CMD_RSP_GET_SPF_STATE && payload >= 4) {
++			gpr_answer.state = words[0];
++		} else if (header.opcode == GPR_BASIC_RSP_RESULT && payload >= 8 && words[0] == APM_CMD_GET_SPF_STATE) {
++			gpr_answer.error = words[1];
++		}
++		/* (the words before the flag, for the waiter on another core: released, and acquired there) */
++		__atomic_store_n(&gpr_answer.there, true, __ATOMIC_RELEASE);
++		return;
++	}
++	/* what is not the manager's answer to the framework's state: the sound's (gpr_command_input(), below) */
++	gpr_command_input(&header, data + header_length, payload);
++}
++
++/* ---- AudioReach's, for whoever plays through it: a command to any of its ports (drivers/sound/sound.c) -------------- */
++
++/*
++ * The graph the sound is played through is the sound's own (drivers/sound/sound.c): its commands go to the manager's port
++ * (1) and to the ports of the graph's modules, their payloads -- a graph's open is the longest, a kilobyte -- in the
++ * packet itself (the manager reads a graph open only so: the main kernel's port found the staging of it out of the
++ * band refused at the parse, every time), and what the modules say of their own -- a buffer of the sound's, written,
++ * is done with -- comes back as a packet nobody waits for.  So: a command over GPR to any port, its answer waited for
++ * as darwin_adsp_apr() waits for the APR ones' (the same lock, the same one answer), and a packet nobody waits for
++ * given to the events' handlers as apr_input() gives them theirs.
++ */
++uint32_t darwin_adsp_gpr_dest_port = GPR_PORT_APM;      /* where the next command goes: the manager's port, or a module's own */
++
++/* Whether this DSP's audio services are AudioReach's (the board's adsp { } audio = "apm"): the sound's path is then
++ * the graph's, not the old services'. */
++bool
++darwin_adsp_audio_reach(void)
++{
++	return audio_reach;
++}
++
++/* Whether the audio services are up and their channel open.  Asked by the sound before anything of its own is set
++ * up: after a panic the loader relaunches the kernel bare, the DSP is not started, and writes to dead hardware --
++ * the SMMU's, the pins' -- were the data abort of every such round on the phone the graph was brought up on. */
++bool
++darwin_adsp_alive(void)
++{
++	return audio_up && glink.channel[CHANNEL_APR].open;
++}
++
++/* A command to one of the audio services' ports over GPR (and its answer waited for, with ms): true when it was sent
++ * and, if waited for, answered; the answer is in apr_answer and, if asked for, in *answer.  It goes to
++ * darwin_adsp_gpr_dest_port.  Sent and not waited for (ms 0): what comes back is the events' handler's.
++ * darwin_adsp_gpr_to() names the port in the call: for a driver that asks beside the sound (the microphones', one day),
++ * where the one variable would be the sound's again between its writing and the packet's. */
++bool
++darwin_adsp_gpr_to(uint32_t source_port, uint32_t dest_port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
++    uint32_t ms, struct darwin_apr_answer *answer)
++{
++	static uint8_t packet[sizeof(struct gpr_header) + 1024];      /* (one at a time, under apr_lock: a graph open is long) */
++	struct gpr_header *header = (struct gpr_header *)packet;
++	bool answered = false;
++	int error;
++
++	if (length > sizeof(packet) - sizeof(*header) || !glink.channel[CHANNEL_APR].open) {
++		return false;
++	}
++	lck_mtx_lock(&apr_lock);
++	bzero(packet, sizeof(packet));
++	header->packet = GPR_PACKET(sizeof(*header) + length, sizeof(*header));
++	header->domains = GPR_DOMAINS(2);
++	header->source_port = source_port;
++	header->dest_port = dest_port;
++	header->opcode = opcode;
++	if (length != 0) {
++		memcpy(packet + sizeof(*header), payload, length);
++	}
++	if (ms == 0) {
++		/* (sent and not waited for: what comes back is the events' handler's) */
++		header->token = token;
++		error = darwin_glink_send(&glink, CHANNEL_APR, packet, (uint32_t)sizeof(*header) + length);
++		apr_out += error == 0;
++		lck_mtx_unlock(&apr_lock);
++		return error == 0;
++	}
++	if (token == 0) {
++		token = apr_next_token++;
++		if (apr_next_token >= 0x01000000u) {
++			apr_next_token = 1;
++		}
++	}
++	header->token = token;
++	apr_answer.there = false;
++	__atomic_store_n(&apr_waited_for, token, __ATOMIC_RELEASE);
++	error = darwin_glink_send(&glink, CHANNEL_APR, packet, (uint32_t)sizeof(*header) + length);
++	if (error != 0) {
++		printf("adsp: gpr: > opcode %#x to port %u: NOT SENT (%d)\n", opcode, header->dest_port, error);
++	} else {
++		apr_out++;
++		for (uint32_t waited = 0; waited < ms && !answered; waited++) {
++			if (__atomic_load_n(&apr_answer.there, __ATOMIC_ACQUIRE) && apr_answer.token == token) {
++				answered = true;
++				if (answer != NULL) {
++					answer->opcode = apr_answer.opcode;
++					answer->token = apr_answer.token;
++					answer->length = apr_answer.length;
++					memcpy(answer->words, apr_answer.words, sizeof(answer->words));
++				}
++				break;
++			}
++			sleep_ms(1);
++		}
++	}
++	__atomic_store_n(&apr_waited_for, 0, __ATOMIC_RELEASE);
++	lck_mtx_unlock(&apr_lock);
++	return answered;
++}
++
++bool
++darwin_adsp_gpr(uint32_t source_port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length, uint32_t ms,
++    struct darwin_apr_answer *answer)
++{
++	return darwin_adsp_gpr_to(source_port, darwin_adsp_gpr_dest_port, token, opcode, payload, length, ms, answer);
++}
++
++/* A packet of the audio services that is not the manager's answer to the framework's state. From the link's thread. */
++static void
++gpr_command_input(const struct gpr_header *header, const uint8_t *payload, uint32_t length)
++{
++	darwin_apr_events_t events;
++	uint32_t words[64];
++	uint32_t taken = length < sizeof(words) ? length : sizeof(words);
++
++	if (header->token == 0 || header->token != __atomic_load_n(&apr_waited_for, __ATOMIC_ACQUIRE)) {
++		/* a packet nobody waits for: the sound's events' handler's, then the microphones' (as apr_input() gives the
++		 * APR ones; the service is 0 here -- the port the packet came from says which module's it is) */
++		bzero(words, sizeof(words));
++		memcpy(words, payload, taken);
++		events = apr_events;
++		if (events != NULL && events(0, (uint16_t)header->source_port, header->opcode, header->token, words, taken)) {
++			return;
++		}
++		events = apr_events_second;
++		if (events != NULL && events(0, (uint16_t)header->source_port, header->opcode, header->token, words, taken)) {
++			return;
++		}
++		return;
++	}
++	/*
++	 * Kept only as the answer to the command waited for (as apr_input() keeps its): a packet nobody took that came
++	 * while a command waited is not to stand in for its answer.
++	 */
++	if (__atomic_load_n(&apr_answer.there, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	memcpy(apr_answer.words, payload, taken);
++	apr_answer.length = length;
++	apr_answer.opcode = header->opcode;
++	apr_answer.token = header->token;
++	/* (the words before the flag, for the waiter on another core: released, and acquired there) */
++	__atomic_store_n(&apr_answer.there, true, __ATOMIC_RELEASE);
++}
++
++/* ---- the files of fw/ for whoever plays: the speakers' configuration, and the DSP's own module registration -------- */
++
++#define FW_FILE_MOST            0x10000  /* no file of the sound's is larger: the amplifiers' configuration is 2 KB, a module registration 156 */
++
++/*
++ * A file of fw/ -- the small image's, the loader's, else the root's (drivers/board/firmware.c) --, read whole into memory of
++ * ours and given back with darwin_adsp_fw_free(): what the sound and the DSP's own asks read (aw882xx_acf.bin, amdb_reg.bin).
++ * NULL: there is none, or it cannot be read, which darwin_firmware_read() says.
++ */
++const uint8_t *
++darwin_adsp_fw_file(const char *name, uint64_t *size)
++{
++	struct darwin_firmware file;
++	uint8_t *copy = NULL;
++
++	if (darwin_firmware_read(&file, "fw", name, FW_FILE_MOST)) {
++		copy = kalloc_data(file.size, Z_WAITOK);
++		if (copy != NULL) {
++			memcpy(copy, file.data, file.size);
++			*size = file.size;
++		}
++		darwin_firmware_release(&file);
++	}
++	return copy;
++}
++
++void
++darwin_adsp_fw_free(const uint8_t *data, uint64_t size)
++{
++	uint8_t *ours = __DECONST(uint8_t *, data);      /* (kfree_data() takes the address of what it frees, and clears it) */
++
++	kfree_data(ours, size);
++}
++
++/* The manager asked whether the framework is up (and up to ms waited for the answer): true when it came; then
++ * gpr_answer says what it was. */
++static bool
++gpr_ask_spf(uint32_t ms)
++{
++	struct {
++		struct gpr_header header;
++		uint32_t payload_address, payload_address_high, memory_map, payload_size;      /* none: the question has no payload */
++	} packet;
++	bool answered = false;
++	uint32_t token;
++	int error;
++
++	if (!glink.channel[CHANNEL_APR].open) {
++		return false;
++	}
++	lck_mtx_lock(&gpr_lock);
++	bzero(&packet, sizeof(packet));
++	packet.header.packet = GPR_PACKET(sizeof(packet), sizeof(packet.header));
++	packet.header.domains = GPR_DOMAINS(2);
++	packet.header.source_port = packet.header.dest_port = GPR_PORT_APM;
++	packet.header.opcode = APM_CMD_GET_SPF_STATE;
++	token = packet.header.token = gpr_next_token++;
++	if (gpr_next_token >= 0x01000000u) {
++		gpr_next_token = 1;
++	}
++	gpr_answer.there = false;
++	__atomic_store_n(&gpr_answer.token, token, __ATOMIC_RELEASE);
++	error = darwin_glink_send(&glink, CHANNEL_APR, &packet, (uint32_t)sizeof(packet));
++	if (error != 0) {
++		step_say("gpr: > APM_CMD_GET_SPF_STATE: NOT SENT (%d)\n", error);
++	} else {
++		gpr_out++;
++		for (uint32_t waited = 0; waited < ms && !answered; waited++) {
++			answered = __atomic_load_n(&gpr_answer.there, __ATOMIC_ACQUIRE);
++			if (!answered) {
++				sleep_ms(1);
++			}
++		}
++	}
++	__atomic_store_n(&gpr_answer.token, 0, __ATOMIC_RELEASE);
++	lck_mtx_unlock(&gpr_lock);
++	return answered;
++}
++
++/* Step 11 on a DSP that speaks AudioReach: whether the framework is up, and what the phone's own audio asks before any graph. */
++static bool
++step_apm(void)
++{
++	uint32_t wait_seconds = 10, asked = 0;
++	uint64_t began = now_us();
++
++	/* boot-arg adsp_apr_wait=N: for how many seconds (default 10) the manager is asked whether the framework is up */
++	PE_parse_boot_argn("adsp_apr_wait", &wait_seconds, sizeof(wait_seconds));
++	announce("ask the audio DSP's AudioReach manager over GPR whether the audio services are up (again and again, as "
++	    "Android does)");
++	for (unsigned ms = 0; ms < 3000 && !glink.channel[CHANNEL_APR].open; ms++) {
++		sleep_ms(1);
++	}
++	if (!glink.channel[CHANNEL_APR].open) {
++		/* (the DSP of the SM8750 opens the channel its device tree names for it -- adsp_apps, which the board's audio = "apm" has
++		 * this driver answer -- and never apr_audio_svc) */
++		step_say("the channel \"%s\" is not open: the DSP has not opened it\n", glink.channel[CHANNEL_APR].name);
++		return false;
++	}
++	while (now_us() - began < wait_seconds * 1000000ull) {
++		asked++;
++		if (gpr_ask_spf(500)) {
++			step_say("the framework's state %u, status %#x (token %u)\n", gpr_answer.state, gpr_answer.error, gpr_next_token - 1);
++			if (gpr_answer.state == 1 || gpr_answer.error != 0) {
++				break;
++			}
++		}
++		sleep_ms(200);
++	}
++	audio_up = gpr_answer.state == 1 && gpr_answer.error == 0;
++	step_say("%s after %llu ms and %u questions (the last answer: the framework's state %u, status %#x)\n",
++	    audio_up ? "THE AUDIO SERVICES ARE UP" : "THE AUDIO SERVICES DO NOT SAY THEY ARE UP", (now_us() - began) / 1000, asked,
++	    gpr_answer.state, gpr_answer.error);
++	if (audio_up) {
++		apm_before_any_graph();
++	}
++	return audio_up;
++}
++
++/* ---- what the phone's own audio does before its first graph ---------------------------------------------- */
++/*
++ * On a DSP that speaks AudioReach, three things are asked of it once the framework is up and before the sound's first
++ * graph.  The main kernel's port had its graphs refused until it sent them, on the phone the graph was brought up on:
++ *   - APM_CMD_CLOSE_ALL, from a control port of ours to the manager's: the first ask of Android's own audio there;
++ *   - PRM_CMD_REQUEST_HW_RSC to the resource manager, from port 7 of ours: what adsp { } prm-asks says, the phone's
++ *     own audio's words -- "without them the graphs' codec-dma resources are not granted and every open fails";
++ *   - AMDB_CMD_REGISTER_MODULES to the module database: the modules a graph may be made of, by the phone's own
++ *     registration data (the MODM chunk of its ACDB file: adsp { } amdb, a file of fw/), in the packet itself, the
++ *     handle zero -- accepted where the same bytes through a mapped pool were refused.
++ * Each is said as it is answered, and a refusal is gone on with: which of the three every DSP needs has not been told.
++ */
++#define APM_CMD_CLOSE_ALL             0x01001013u
++#define PRM_CMD_REQUEST_HW_RSC        0x0100100fu
++#define AMDB_CMD_REGISTER_MODULES     0x0100101eu
++#define GPR_PORT_PRM                  2        /* the resource manager's (the sound asks it for clocks as well) */
++#define GPR_PORT_AMDB                 3        /* the module database's */
++#define GPR_OUR_CONTROL_PORT          3        /* of ours: the control port CLOSE_ALL goes from ... */
++#define GPR_OUR_PRM_PORT              7        /* ... and the one the resource manager's answers come to */
++#define GPR_OUR_AMDB_PORT             0x2005u
++#define PRM_ASK_WORDS                 9        /* adsp { } prm-asks: nine words an ask, as the phone's own packets carry them */
++#define AMDB_MOST_BYTES               2048
++
++/* One of them, to `theirs' from `ours', waited for: true when it was answered and not refused. */
++static bool
++apm_ask(uint32_t ours, uint32_t theirs, uint32_t opcode, const void *payload, uint32_t length, uint32_t ms, const char *what)
++{
++	struct darwin_apr_answer answer;
++	uint32_t port = darwin_adsp_gpr_dest_port;
++	bool ok;
++
++	darwin_adsp_gpr_dest_port = theirs;
++	ok = darwin_adsp_gpr(ours, 0, opcode, payload, length, ms, &answer);
++	darwin_adsp_gpr_dest_port = port;
++	if (!ok) {
++		step_say("%s: NO ANSWER within %u ms\n", what, ms);
++		return false;
++	}
++	if (answer.opcode == GPR_BASIC_RSP_RESULT) {
++		step_say("%s: the status %u (%s)\n", what, answer.words[1], answer.words[1] == 0 ? "ACCEPTED" : "REFUSED");
++		return answer.words[1] == 0;
++	}
++	step_say("%s: answered, opcode %#x\n", what, answer.opcode);
++	return true;
++}
++
++static void
++apm_before_any_graph(void)
++{
++	step_say("what the phone's own audio asks of the audio services before any graph\n");
++	(void)apm_ask(GPR_OUR_CONTROL_PORT, GPR_PORT_APM, APM_CMD_CLOSE_ALL, NULL, 0, 1000, "the manager's store closed (CLOSE_ALL)");
++	for (unsigned i = 0; i < prm_ask_count; i++) {
++		char what[96];
++
++		snprintf(what, sizeof(what), "the resource manager: the phone's own ask %u (parameter %#x)", i + 1, prm_asks[PRM_ASK_WORDS * i + 5]);
++		(void)apm_ask(GPR_OUR_PRM_PORT, GPR_PORT_PRM, PRM_CMD_REQUEST_HW_RSC, &prm_asks[PRM_ASK_WORDS * i], PRM_ASK_WORDS * 4, 2000, what);
++		sleep_ms(100);
++	}
++	if (amdb_file != NULL) {
++		uint64_t size = 0;
++		static uint8_t packet[16 + AMDB_MOST_BYTES];
++		uint8_t *blob = __DECONST(uint8_t *, darwin_adsp_fw_file(amdb_file, &size));
++
++		if (blob == NULL) {
++			step_say("no %s (adsp { } amdb) in fw/: the modules are not registered\n", amdb_file);
++		} else if (size == 0 || size > AMDB_MOST_BYTES) {
++			step_say("%s is %llu bytes: not a module registration\n", amdb_file, size);
++		} else {
++			/* the command's wrapper of sixteen bytes: no address, the handle zero (the payload is the packet's own), and
++			 * the payload's size */
++			uint32_t descriptor[4] = { 0, 0, 0, (uint32_t)size };
++
++			memcpy(packet, descriptor, sizeof(descriptor));
++			memcpy(packet + sizeof(descriptor), blob, (size_t)size);
++			(void)apm_ask(GPR_OUR_AMDB_PORT, GPR_PORT_AMDB, AMDB_CMD_REGISTER_MODULES, packet, sizeof(descriptor) + (uint32_t)size,
++			    3000, "the module database: the phone's own modules registered");
++		}
++		darwin_adsp_fw_free(blob, size);
++	}
++}
++
++
+ /* ---- the battery manager, on the channel PMIC_RTR_ADSP_APPS ------------------------------------------ */
+ 
+ /*
+@@ -919,6 +1452,8 @@ link_input(unsigned channel, const uint8_t *data, uint32_t length)
+ 		battmgr_input(data, length);
+ 	} else if (channel == CHANNEL_FASTRPC) {
+ 		darwin_fastrpc_input(data, length);
++	} else if (audio_reach) {
++		gpr_input(data, length);
+ 	} else {
+ 		apr_input(data, length);
+ 	}
+@@ -928,7 +1463,8 @@ static void
+ link_stop(void)
+ {
+ 	if (link_end()) {
+-		printf("adsp: link: APR sent %u and received %u packets\n", apr_out, apr_in);
++		printf("adsp: link: %s sent %u and received %u packets\n", audio_reach ? "GPR" : "APR", audio_reach ? gpr_out : apr_out,
++		    audio_reach ? gpr_in : apr_in);
+ 	}
+ }
+ 
+@@ -940,11 +1476,11 @@ step_link(void)
+ 	bool open;
+ 
+ 	if (!link_runs) {
+-		apr_in = apr_out = 0;
++		apr_in = apr_out = gpr_in = gpr_out = 0;
+ 		audio_up = false;
+ 	}
+ 	open = link_take_up();
+-	step_say("the channel \"apr_audio_svc\" is %s\n", glink.channel[CHANNEL_APR].open ? "OPEN" : "NOT OPEN");
++	step_say("the channel \"%s\" is %s\n", glink.channel[CHANNEL_APR].name, glink.channel[CHANNEL_APR].open ? "OPEN" : "NOT OPEN");
+ 	return open;
+ }
+ 
+@@ -979,6 +1515,9 @@ step_apr(void)
+ 	uint32_t wait_seconds = 10, asked = 0, state = 0;
+ 	uint64_t began = now_us();
+ 
++	if (audio_reach) {
++		return step_apm();              /* (AudioReach's: the manager asked over GPR, on the channel adsp_apps) */
++	}
+ 	/* boot-arg adsp_apr_wait=N: for how many seconds (default 10) the core service is asked whether the audio services are up */
+ 	PE_parse_boot_argn("adsp_apr_wait", &wait_seconds, sizeof(wait_seconds));
+ 	announce("ask the audio DSP's core service over APR whether the audio services are up (again and again, as Android "
+@@ -1101,8 +1640,9 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
+ 	run_steps();
+ 	services = darwin_qrtr_services(&qrtr);
+ 	if (bringup.step == STEPS && dsp_started) {
+-		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
+-		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr.peer, services);
++		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (%s), %llu ms after the kernel began on it (the "
++		    "root's waited for included): node %u, %u services; it stays on\n", audio_reach ? "AudioReach, over GPR" : "APR",
++		    (now_us() - began) / 1000, qrtr.peer, services);
+ 		darwin_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, drivers/sound/sound.c) */
+ 		darwin_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, drivers/sound/mic.c) */
+ 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
+@@ -1143,6 +1683,21 @@ darwin_adsp_init(void)
+ 	adsp_firmware = board->adsp.firmware;
+ 	adsp_memory = board->adsp.memory;
+ 	adsp_memory_size = board->adsp.memory_size;
++	dtb_memory = board->adsp.dtb_memory;
++	dtb_memory_size = board->adsp.dtb_memory_size;
++	dtb_pas = board->adsp.dtb_pas;
++	amdb_file = board->adsp.amdb;
++	prm_ask_count = board->adsp.prm_ask_count;
++	memcpy(prm_asks, board->adsp.prm_asks, sizeof(prm_asks));
++	if (board->adsp.audio_reach) {
++		/* (the manager's channel, and what it may send into: as the port on the common kernel's tree had it on the SM8750, twenty of
++		 * 512 bytes; the DSP opens adsp_apps -- the qcom,gpr node of its own device tree -- and never apr_audio_svc) */
++		audio_reach = true;
++		glink.channel[CHANNEL_APR].name = "adsp_apps";
++		glink.channel[CHANNEL_APR].intents[0].size = 0x200;
++		glink.channel[CHANNEL_APR].intents[0].count = 20;
++		bzero(&glink.channel[CHANNEL_APR].intents[1], 2 * sizeof(glink.channel[CHANNEL_APR].intents[1]));
++	}
+ 	if (board->adsp.charge_counter_divisor != 0) {
+ 		charge_counter_divisor = board->adsp.charge_counter_divisor;
+ 	}
+@@ -1150,7 +1705,7 @@ darwin_adsp_init(void)
+ 		/* all of it, on a thread of its own, and left up */
+ 		last_step = STEPS;
+ 		keep = true;
+-		quiet = true;
++		quiet = !darwin_boot_option("adsp_loud");  /* (boot-arg adsp_loud=1: the steps said to the loader's log as well) */
+ 		bringup.pause_ms = 0;
+ 		listen_seconds = 1;
+ 		bringup.new_from = STEPS + 1;
+diff --git a/drivers/sound/sound.c b/drivers/sound/sound.c
+--- a/drivers/sound/sound.c
++++ b/drivers/sound/sound.c
+@@ -4,6 +4,22 @@
+  * unless boot-arg sound=N asks for it, with adsp=1 (drivers/soc/adsp.c), which starts the DSP and
+  * calls darwin_sound_dsp_up() once its audio services are up.
+  *
++ * Two ways, by the DSP (board/adsp.c, darwin_adsp_audio_reach(): the board's adsp { } audio = "apm").  The DSPs of the
++ * older audio are told over APR, by ASM, ADM and AFE, as told below.  The DSPs of the newer one speak AudioReach only,
++ * and there the sound goes through a graph of this file's own, told over GPR -- a write endpoint, a decoder, a
++ * converter, a volume control, a format converter, the logger, into the I2S sink the amplifiers hang on --, with the
++ * periods written to the endpoint out of the SHARED MEMORY (the DSP reads that as it is; none of the old services is
++ * there to map memory for).  It is kept together below, under "AudioReach's: the graph"; its commands and their payloads
++ * are the main kernel's port's, as they were seen playing on the OnePlus 13.  The levels mean the same there, but:
++ *   sound=1  only the sound's pins (the interface's, and the amplifiers' enables where the board names them: speaker { }
++ *            enables), taken and given back: the graph is not brought up at this level
++ *   sound_pad=N   a fixed pad on everything that goes to the speakers, N shifts of 6 dB (default 1; 0: none, at most 3):
++ *            the amplifiers stay at Android's own level there (speaker { } playing) and the DSP is not asked for less,
++ *            so this, with the guard's, is where Darwin's level is kept under it
++ *   sound_step=N  the graph's bring-up stops after its Nth step (afe_reach_on() says which), and the run ends there:
++ *            for a phone that does not live through all of it
++ *   sound_smmu=0  the periods are not mapped for the DSP through the SMMU, but given as their own addresses
++ *
+  * Under Android the speakers' sound goes from the audio server through three of the DSP's
+  * services: ASM, a stream the samples are written into; ADM, the matrix that routes a stream to
+  * a device path ("COPP"); and AFE, the port at the SoC's interface. The amplifiers
+@@ -169,6 +185,7 @@ static struct block tlmm = { "pin controller", 0, 0x100000 };   /* where: the So
+ #define GPIO_IO(n)              (0x1000u * (n) + 4)     /* bit 0 in, bit 1 out */
+ #define CFG_8MA                 (3u << 6)
+ #define CFG_OUTPUT              (1u << 9)
++#define CFG_16MA                 (7u << 6)
+ 
+ /*
+  * The sound's four pins. Which pins of the SoC they are, and which of a pin's functions is the sound's,
+@@ -190,21 +207,52 @@ static struct {
+ static uint32_t found_cfg[TDM_PINS], found_io[TDM_PINS];
+ static bool pins_taken;
+ 
++/* The amplifiers' enable pins (speaker { } enables: SD_N, active high), driven with the sound's pins as Android's
++ * active state has them; 0: the board's amplifiers have none. */
++static unsigned enable_pin[2];
++static char enable_name[2][48];
++static uint32_t found_enable_cfg[2], found_enable_io[2];
++
+ static void
+ pins_on(void)
+ {
++	const struct darwin_board *board = darwin_board();
++
+ 	for (unsigned i = 0; i < TDM_PINS; i++) {
+-		tdm_pins[i].pin = darwin_board()->speaker.sound_pin[i];
++		tdm_pins[i].pin = board->speaker.sound_pin[i];
+ 		snprintf(tdm_pins[i].name, sizeof(tdm_pins[i].name), "gpio%u (%s)", tdm_pins[i].pin, tdm_pins[i].what);
+ 	}
++	for (unsigned i = 0; i < 2; i++) {
++		enable_pin[i] = board->speaker.enable[i];
++		snprintf(enable_name[i], sizeof(enable_name[i]), "gpio%u (the amplifier %#x's enable)", enable_pin[i],
++		    board->speaker.address[i]);
++	}
+ 	for (unsigned i = 0; i < TDM_PINS; i++) {
+ 		found_cfg[i] = get(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin));
+ 		found_io[i] = get(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin));
+ 	}
++	for (unsigned i = 0; i < 2; i++) {
++		if (enable_pin[i] != 0) {
++			found_enable_cfg[i] = get(&tlmm, enable_name[i], GPIO_CFG(enable_pin[i]));
++			found_enable_io[i] = get(&tlmm, enable_name[i], GPIO_IO(enable_pin[i]));
++		}
++	}
+ 	pins_taken = true;
+ 	for (unsigned i = 0; i < TDM_PINS; i++) {
+-		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), tdm_pins[i].io);
+-		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), tdm_pins[i].cfg | (uint32_t)darwin_board()->speaker.sound_function << 2);
++		/* (which of them are outputs is the board's where it says so (speaker { } sound-outputs); else the driver's: the
++		 * clock and the frame sync are, the data lines are not) */
++		bool output = board->speaker.sound_output_said ? board->speaker.sound_output[i] != 0 : tdm_pins[i].io != 0;
++		uint32_t cfg = board->speaker.sound_output_said ? CFG_8MA | (output ? CFG_OUTPUT : 0) : tdm_pins[i].cfg;
++
++		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), output ? 2 : 0);
++		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), cfg | (uint32_t)board->speaker.sound_function << 2);
++	}
++	/* the enables: plain outputs at 16 mA, driven high (the OnePlus 13's active state for them) */
++	for (unsigned i = 0; i < 2; i++) {
++		if (enable_pin[i] != 0) {
++			put(&tlmm, enable_name[i], GPIO_IO(enable_pin[i]), 2);
++			put(&tlmm, enable_name[i], GPIO_CFG(enable_pin[i]), CFG_16MA | CFG_OUTPUT);
++		}
+ 	}
+ }
+ 
+@@ -219,6 +267,13 @@ pins_off(void)
+ 		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), found_io[i] & 2);
+ 		get(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin));
+ 	}
++	for (unsigned i = 0; i < 2; i++) {
++		if (enable_pin[i] != 0) {
++			put(&tlmm, enable_name[i], GPIO_CFG(enable_pin[i]), found_enable_cfg[i]);
++			put(&tlmm, enable_name[i], GPIO_IO(enable_pin[i]), found_enable_io[i] & 2);
++			get(&tlmm, enable_name[i], GPIO_CFG(enable_pin[i]));
++		}
++	}
+ 	pins_taken = false;
+ }
+ 
+@@ -488,6 +543,278 @@ static vm_offset_t buffer;              /* BUFFER_BYTES of ours, the periods (an
+ static uint64_t buffer_address;         /* as the DSP is to know it */
+ 
+ /* Our buffer behind the DSP's addresses from AUDIO_ADDRESSES on, through a context of ours. With darwin_smmu_lock held. */
++/* ---- AudioReach's: the graph (the DSPs of the newer audio) ------------------------------------------- */
++
++/*
++ * The audio services of the DSPs of the newer audio are AudioReach's (board/adsp.c: the board's adsp { } audio = "apm"),
++ * and there nothing of ASM, ADM and AFE is.  The sound goes through a graph of this file's own, told over GPR
++ * (darwin_adsp_gpr()): a write endpoint (a shared-memory endpoint, with one input port of its own), a PCM decoder, a
++ * PCM converter, a volume control, a multi-format converter, a data logger -- the chain's terminator --, and the I2S
++ * sink of the secondary MI2S, across two subgraphs; 48 kHz, 16 bits in, 32-bit slots out.  The periods are the shared
++ * memory's, mapped for the DSP by a command of their own whose handle every write carries.
++ *
++ * The shapes of the commands, their payloads and their order are the main kernel's port's (K90's annibale_audio_reach.c's,
++ * byte for byte, as that port changed them for the OnePlus 13), as they were seen playing there.  What that port learned
++ * on the way, and this keeps to: a graph is opened with ONE command whose payload -- the subgraphs', the containers',
++ * the modules' and the links' blocks -- is the packet's own (the manager reads a graph only so: staged elsewhere, the
++ * packet a bare descriptor, it was refused at the parse every time); the endpoint's input format goes to the endpoint
++ * module's own port, not to the manager's (without it the endpoint has nothing to size its buffers with, and every
++ * write meets "no memory"); the graph commands carry a PARAM_ID_SUBGRAPH_LIST block, not a bare pair; the link ends of
++ * a cross-subgraph link are port 2; a write is fire-and-forget, its "done" an event matched by the token; and the graph
++ * is started and fed at once -- a started graph that no data ever reached died on the DSP about two minutes in.
++ */
++static bool reach;                      /* this DSP's audio services are AudioReach's (darwin_sound_dsp_up() asks) */
++static bool reach_graph_up;             /* the graph is open and started: take_down() stops it */
++static bool reach_begun;                /* darwin_sound_dsp_up() has started the thread once this run */
++static uint64_t buffer_phys;            /* where the periods are, as the DSP is to read them: the shared memory's */
++static unsigned pad_shift = 1;          /* boot-arg sound_pad=N (darwin_sound_dsp_up()): what goes to the speakers, N shifts under */
++static uint32_t reach_stop_at_end = 1;  /* boot-arg sound_off=0: the graph is not stopped at the run's end */
++static int16_t shadow[PERIODS * PERIOD_FRAMES * 2] __attribute__((aligned(4096)));    /* the CPU's own copy: the shared
++											 * memory's window is device memory, which takes no vector or
++											 * unaligned access, so nothing is worked on in it */
++extern bool darwin_adsp_gpr(uint32_t source_port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
++    uint32_t ms, struct darwin_apr_answer *answer);
++extern uint32_t darwin_adsp_gpr_dest_port;
++extern bool darwin_adsp_audio_reach(void);
++
++#define GPR_PORT_APM                  1               /* the manager's port (board/adsp.c's) */
++#define GPR_PORT_PRM                  2               /* the PRM module's own: clocks and hardware cores are asked of it */
++#define GPR_BASIC_RSP_RESULT          0x02001005u     /* the manager's answer to a command: the command's opcode, and its status */
++#define REACH_SRC_PORT                0x2001u         /* K90's OUR_PORT: a graph client's port */
++#define REACH_SG_SPEAKER              0x4005u
++#define REACH_SG_PLAY                 0x4001u
++/* our own instance ids, in the range the framework keeps for clients (0x6000..0x7000): the phone's real ones belong to the
++ * graphs its boot made, and creating ours with the same numbers would collide with them */
++#define REACH_IID_SPK_I2S             0x6051u         /* the I2S sink of the secondary MI2S */
++#define REACH_IID_PLAY_SHMEM          0x6001u         /* the write endpoint */
++#define REACH_IID_PLAY_DEC            0x6002u         /* the PCM decoder */
++#define REACH_IID_PLAY_CNV            0x6003u         /* the PCM converter */
++#define REACH_IID_PLAY_VOL            0x6004u         /* the volume control */
++#define REACH_IID_PLAY_MFC            0x6005u         /* the multi-format converter */
++#define REACH_IID_PLAY_LOG            0x6006u         /* the data logger: the chain's terminator */
++#define REACH_CHANNELS                2
++#define REACH_OP_MEM_MAP              0x0100100cu     /* the manager: memory mapped, the map's handle the answer */
++#define REACH_OP_MEM_MAP_DONE         0x02001001u
++#define REACH_OP_SET_CFG              0x01001006u     /* the manager: parameters set */
++#define REACH_OP_GRAPH_PREPARE        0x01001001u     /* the manager: a subgraph prepared, started, stopped */
++#define REACH_OP_GRAPH_START          0x01001002u
++#define REACH_OP_GRAPH_STOP           0x01001003u
++#define REACH_OP_PRM_REQUEST          0x0100100fu     /* the PRM: a clock or a hardware core asked for */
++#define REACH_OP_PRM_REQUESTED        0x02001002u
++#define REACH_WRITE                   0x0400100au     /* the endpoint: a buffer written */
++#define REACH_WRITE_DONE              0x05001004u     /* ... and its answer, an event: the buffer is done with */
++#define REACH_WAIT_MS                 8000            /* the graph's asks wait as long as K90's do: eight seconds */
++
++static uint32_t reach_map_handle;        /* the manager's map of the periods: what every write carries */
++
++/* The request buffer: a command's wrapper of sixteen bytes, then its parameter blocks.  A block: the module's instance
++ * id, the parameter's id, the payload's size and its address (none: it is in the packet); padded to eight. */
++static uint8_t rb[1024];
++static uint32_t rb_at;
++
++static void
++rb_reset(void)
++{
++	rb_at = 16;                                   /* the command wrapper's sixteen bytes */
++	bzero(rb, 16);
++}
++
++static void
++rb_put32(uint32_t v)
++{
++	if (rb_at + 4 <= sizeof(rb)) {
++		memcpy(rb + rb_at, &v, 4);
++		rb_at += 4;
++	}
++}
++
++static void
++rb_put16(uint16_t v)
++{
++	if (rb_at + 2 <= sizeof(rb)) {
++		memcpy(rb + rb_at, &v, 2);
++		rb_at += 2;
++	}
++}
++
++static void
++rb_put8(uint8_t v)
++{
++	if (rb_at < sizeof(rb)) {
++		rb[rb_at++] = v;
++	}
++}
++
++static uint32_t
++rb_param_begin(uint32_t iid, uint32_t id)
++{
++	uint32_t at = rb_at;
++
++	rb_put32(iid);
++	rb_put32(id);
++	rb_put32(0);
++	rb_put32(0);
++	return at;
++}
++
++static void
++rb_param_end(uint32_t at)
++{
++	uint32_t pad = (rb_at + 7u) & ~7u;
++
++	while (rb_at < pad && rb_at < sizeof(rb)) {
++		rb[rb_at++] = 0;
++	}
++	memcpy(rb + at + 8, &(uint32_t){ rb_at - at - 16 }, 4);
++}
++
++static void
++rb_cmd_end(void)
++{
++	memcpy(rb + 12, &(uint32_t){ rb_at - 16 }, 4);
++}
++
++/* A whole graph-open command: the subgraph's properties, its container's, the module list, the modules' ports and the
++ * links, every block in the form the manager expects. */
++struct reach_mod {
++	uint32_t module, iid, inputs, outputs;
++};
++struct reach_link {
++	uint32_t from, to;
++};
++
++static bool reach_period_write(unsigned period);
++
++/* One command of the graph's, over GPR, to darwin_adsp_gpr_dest_port, waited for up to ms: true if the answer is the
++ * basic one with status 0, or the opcode `wanted' (then in *answer).  As command() is for the APR services'. */
++static bool
++reach_command(const char *what, uint32_t opcode, const void *payload, uint32_t length, uint32_t wanted, uint32_t ms,
++    struct darwin_apr_answer *answer)
++{
++	struct darwin_apr_answer local;
++	uint32_t port = darwin_adsp_gpr_dest_port;
++
++	if (answer == NULL) {
++		answer = &local;
++	}
++	snprintf(last_write, sizeof(last_write), "sent %s (opcode %#x to port %u)", what, opcode, port);
++	if (!darwin_adsp_gpr(REACH_SRC_PORT, 0, opcode, payload, length, ms, answer)) {
++		say("sound: %s (opcode %#x to port %u): NO ANSWER\n", what, opcode, port);
++		return false;
++	}
++	if (answer->opcode == GPR_BASIC_RSP_RESULT && answer->words[0] == opcode) {
++		say("sound: %s: %s%s\n", what, answer->words[1] == 0 ? "done" : "REFUSED: ", answer->words[1] == 0 ? "" :
++		    darwin_apr_status_name(answer->words[1]));
++		return answer->words[1] == 0 && wanted == 0;
++	}
++	if (wanted != 0 && answer->opcode == wanted) {
++		return true;
++	}
++	say("sound: %s: an answer not expected: opcode %#x, %u bytes: %#x %#x\n", what, answer->opcode, answer->length,
++	    answer->words[0], answer->words[1]);
++	return false;
++}
++
++/* The request buffer's, to the manager's port: the wrapper's payload size made fresh for EVERY send (without it the sends
++ * carried the previous command's stale size -- zero, after the buffer's reset -- and the manager parsed NO parameters at
++ * all: every graph "open" was a vacuous success, nothing was ever created, and every prepare and set-parameters after it
++ * failed on a subgraph that did not exist). */
++static bool
++reach_send(const char *what, uint32_t opcode, uint32_t wanted, struct darwin_apr_answer *answer)
++{
++	rb_cmd_end();
++	darwin_adsp_gpr_dest_port = GPR_PORT_APM;
++	return reach_command(what, opcode, rb, rb_at, wanted, REACH_WAIT_MS, answer);
++}
++
++static uint32_t reach_link_port = 1;     /* the link ends' port ids (K90's cross link ends at 2) */
++
++static bool
++reach_graph_open(const char *what, uint32_t sg, uint32_t dir, const struct reach_mod *mods, unsigned n_mods,
++    const struct reach_link *links, unsigned n_links)
++{
++	uint32_t at;
++
++	rb_reset();
++	at = rb_param_begin(1, 0x08001001);
++	rb_put32(1); rb_put32(sg);
++	rb_put32(3);
++	rb_put32(0x0800100e); rb_put32(4); rb_put32(2);
++	rb_put32(0x0800100f); rb_put32(4); rb_put32(dir);
++	rb_put32(0x08001010); rb_put32(4); rb_put32(1);
++	rb_param_end(at);
++	at = rb_param_begin(1, 0x08001000);
++	rb_put32(1); rb_put32(sg);
++	rb_put32(4);
++	rb_put32(0x08001011); rb_put32(8); rb_put32(1); rb_put32(0x0b001001);
++	rb_put32(0x08001012); rb_put32(4); rb_put32(1);
++	rb_put32(0x08001013); rb_put32(4); rb_put32(8192);
++	rb_put32(0x08001014); rb_put32(4); rb_put32(2);
++	rb_param_end(at);
++	at = rb_param_begin(1, 0x08001002);
++	rb_put32(1); rb_put32(sg);
++	rb_put32(sg);
++	rb_put32(n_mods);
++	for (unsigned i = 0; i < n_mods; i++) {
++		rb_put32(mods[i].module);
++		rb_put32(mods[i].iid);
++	}
++	rb_param_end(at);
++	at = rb_param_begin(1, 0x08001003);
++	rb_put32(n_mods);
++	for (unsigned i = 0; i < n_mods; i++) {
++		rb_put32(mods[i].iid);
++		rb_put32(1);
++		rb_put32(0x08001015);
++		rb_put32(8);
++		rb_put32(mods[i].inputs);
++		rb_put32(mods[i].outputs);
++	}
++	rb_param_end(at);
++	at = rb_param_begin(1, 0x08001004);
++	rb_put32(n_links);
++	for (unsigned i = 0; i < n_links; i++) {
++		rb_put32(links[i].from);
++		rb_put32(1);
++		rb_put32(links[i].to);
++		rb_put32(reach_link_port);
++	}
++	rb_param_end(at);
++	return reach_send(what, 0x01001000, 0, NULL);
++}
++
++/* One of the graph commands on a subgraph: prepare, start, stop.  K90's own form: they carry a parameter block --
++ * PARAM_ID_SUBGRAPH_LIST (0x08001005) with {count, subgraph id} -- not a bare pair: the bare pair this always sent was met
++ * with a bad parameter on this firmware, and every set-parameters after a failed prepare refused in turn. */
++static bool
++reach_graph_cmd(const char *what, uint32_t opcode, uint32_t sg, uint32_t ms)
++{
++	uint32_t at;
++
++	rb_reset();
++	at = rb_param_begin(1, 0x08001005);
++	rb_put32(1);
++	rb_put32(sg);
++	rb_param_end(at);
++	rb_cmd_end();
++	darwin_adsp_gpr_dest_port = GPR_PORT_APM;
++	return reach_command(what, opcode, rb, rb_at, 0, ms, NULL);
++}
++
++/* The period into the window the DSP reads (the shared memory's: its device memory is written a half-word at a time),
++ * shifted right by `shift' -- a fixed pad: one shift is 6 dB; arithmetic, for the samples are signed. */
++static void
++copy_to_window(unsigned period, unsigned shift)
++{
++	volatile uint16_t *out = (volatile uint16_t *)(buffer + 4096 * period);
++	const int16_t *samples = shadow + PERIOD_FRAMES * 2 * period;
++
++	for (uint32_t i = 0; i < PERIOD_BYTES / 2; i++) {
++		out[i] = (uint16_t)(samples[i] >> shift);
++	}
++	OSMemoryBarrier();                /* the DSP reads it by DMA: all that was written is to be seen */
++}
++
+ static bool
+ space_on(void)
+ {
+@@ -496,16 +823,58 @@ space_on(void)
+ 	if (!darwin_smmu_find(&space)) {
+ 		return false;
+ 	}
++	space.stream[1].id = darwin_board()->smmu.audio_stream_2[0];
++	space.stream[1].mask = darwin_board()->smmu.audio_stream_2[1];
++	space.streams = reach && space.stream[1].id != 0 ? 2 : 1;     /* (the dais' second stream, which the endpoint's fetch of the
++	                                                 * sound's AudioReach path may ride: through the same context, whichever of the two it comes in on) */
++	if (!darwin_smmu_find(&space)) {
++		return false;
++	}
+ 	if (space.passed) {
+ 		return true;
+ 	}
+ 	if (pause_ms) {
+ 		sleep_ms(pause_ms);
+ 	}
++	if (reach) {
++		/*
++		 * On a DSP that speaks AudioReach the periods are in the shared memory, and mapped for the DSP at their own addresses -- and through
++		 * the write's own view of them too: the write's address carries the stream's low bits in 32..35, and that view walks root [n + 4],
++		 * which was ZERO: every write of every address form faulted at the SMMU, and the module answered "no memory" (the main kernel's
++		 * port, and the port on the common kernel's tree on the OnePlus 13, 2026-11).
++		 */
++		uint64_t view = buffer_phys | (AUDIO_STREAM_BITS & 0xfull << 32);
++
++		return darwin_smmu_map(&space, buffer_phys, buffer_phys, SHARED_BYTES, SMMU_MEMORY) &&
++		    darwin_smmu_map(&space, view, buffer_phys, SHARED_BYTES, SMMU_MEMORY) && darwin_smmu_on(&space);
++	}
+ 	/* (entered once and kept: the next user after the last has left finds the tables as they were, the same buffer behind them) */
+ 	return darwin_smmu_map_kernel(&space, AUDIO_ADDRESSES, buffer, SHARED_BYTES, SMMU_MEMORY) && darwin_smmu_on(&space);
+ }
+ 
++/*
++ * The stream's match registers and the context as they were found.  On a DSP that speaks AudioReach nothing of the SMMU's globals is written
++ * back: the restore writes, and the fault-status read after them, were external aborts three rounds running on the OnePlus 13 (TrustZone's
++ * own high bits in the old values, a context bank gone quiet), and every boot programs these registers anew anyway -- the context alone is
++ * switched off, a write that has always gone through.  With darwin_smmu_lock held.
++ */
++static void
++space_off(void)
++{
++	if (!space.on) {
++		darwin_smmu_off(&space);              /* (nothing is on: what was taken over and never switched on is still put back) */
++		return;
++	}
++	if (!reach) {
++		darwin_smmu_off(&space);
++		return;
++	}
++	say("sound: the audio stream's match register%s and context %u of the SMMU are left as they are (the context off)\n",
++	    space.streams > 1 ? "s" : "", space.context);
++	wr(space.bank + SMMU_CB_SCTLR, 0);
++	space.on = space.found = false;
++}
++
+ /*
+  * The DSP's view of our memory is one: the sound's periods and the microphones' buffers behind them
+  * (drivers/sound/mic.c), through the same stream and context. Whoever comes first sets it up, whoever
+@@ -517,22 +886,68 @@ static bool
+ shared_get(unsigned user)
+ {
+ 	if (space_users == 0) {
+-		if (buffer == 0 && kmem_alloc(kernel_map, &buffer, SHARED_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+-		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-			buffer = 0;
+-			say("sound: no memory for the DSP's buffers\n");
+-			return false;
+-		}
+-		if (!space_on()) {
+-			return false;
+-		}
+-		buffer_address = space.passed ? (kvtophys(buffer) | AUDIO_STREAM_BITS) : (AUDIO_ADDRESSES | AUDIO_STREAM_BITS);
+-		if (space.passed) {
+-			for (unsigned page = 1; page < SHARED_BYTES / 4096; page++) {
+-				if (kvtophys(buffer + 4096 * page) != kvtophys(buffer) + 4096 * page) {
+-					say("sound: the DSP's buffers are not one piece of memory, and the stream is not translated\n");
++		if (reach) {
++			/* the periods in the SHARED MEMORY itself (soc: ipc { } smem), its second megabyte: the DSP reads it as it is, and it is
++			 * where every payload of ours it has ever read rode -- a page of the kernel's own behind the SMMU it did not read
++			 * once while the writes reached it (the main kernel's port) */
++			if (buffer == 0) {
++				uint64_t smem = darwin_board()->ipc.smem;
++
++				if (smem == 0) {
++					say("sound: no shared memory for the DSP's buffers (ipc { } in the SoC file)\n");
+ 					return false;
+ 				}
++				buffer_phys = (smem + 0x100000) & ~0xfffull;
++				buffer = ml_io_map(buffer_phys, SHARED_BYTES);
++				if (buffer == 0) {
++					say("sound: the buffer at %#llx would not map\n", (unsigned long long)buffer_phys);
++					buffer_phys = 0;
++					return false;
++				}
++				say("sound: the DSP's buffers at %#llx..%#llx (the shared memory)\n", (unsigned long long)buffer_phys,
++				    (unsigned long long)(buffer_phys + SHARED_BYTES));
++				/* silence, before anything is written: what was there is not the DSP's to play */
++				for (unsigned period = 0; period < BUFFER_BYTES / 4096; period++) {
++					copy_to_window(period, 0);
++				}
++			}
++			/* boot-arg sound_smmu=N: on a DSP that speaks AudioReach, whether the periods are mapped for the DSP through the SMMU
++			 * (1, the default: a context of ours, the periods at their own addresses) or given as they are (0) */
++			uint32_t want_smmu = 1;
++
++			PE_parse_boot_argn("sound_smmu", &want_smmu, sizeof(want_smmu));
++			if (want_smmu != 0) {
++				if (!space_on()) {
++					return false;
++				}
++			} else {
++				space.passed = true;        /* (the addresses go out as they are, and space_off() has nothing to put back) */
++			}
++			/* boot-arg sound_streambits=N: on a DSP that speaks AudioReach, whether the address a write carries has the stream's
++			 * low bits in 32..35 (1, the default: as K90's does, and as the tree's iommus of the dais say) or is the period's
++			 * own, plain (0) */
++			uint32_t stream_bits = 1;
++
++			PE_parse_boot_argn("sound_streambits", &stream_bits, sizeof(stream_bits));
++			buffer_address = buffer_phys | (stream_bits ? AUDIO_STREAM_BITS : 0);
++		} else {
++			if (buffer == 0 && kmem_alloc(kernel_map, &buffer, SHARED_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
++			    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++				buffer = 0;
++				say("sound: no memory for the DSP's buffers\n");
++				return false;
++			}
++			if (!space_on()) {
++				return false;
++			}
++			buffer_address = space.passed ? (kvtophys(buffer) | AUDIO_STREAM_BITS) : (AUDIO_ADDRESSES | AUDIO_STREAM_BITS);
++			if (space.passed) {
++				for (unsigned page = 1; page < SHARED_BYTES / 4096; page++) {
++					if (kvtophys(buffer + 4096 * page) != kvtophys(buffer) + 4096 * page) {
++						say("sound: the DSP's buffers are not one piece of memory, and the stream is not translated\n");
++						return false;
++					}
++				}
+ 			}
+ 		}
+ 	}
+@@ -548,7 +963,7 @@ shared_put(unsigned user)
+ 	}
+ 	space_users &= ~(1u << user);
+ 	if (space_users == 0) {
+-		darwin_smmu_off(&space);
++		space_off();
+ 	}
+ }
+ 
+@@ -557,6 +972,11 @@ darwin_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byte
+ {
+ 	bool ok;
+ 
++	/* (and which way with the memory is the DSP's to say, as darwin_sound_dsp_up() asks it: on a DSP that speaks AudioReach
++	 * the buffers are the shared memory's, read as they lie -- the kernel's own behind the SMMU is a way that DSP did not
++	 * read once; asked of before the sound's start, the microphones' alone, this was left unanswered and the memory was
++	 * the kernel's own at the DSP's alias of 0x10000000: the OnePlus 13, 2026-11-25) */
++	reach = darwin_adsp_audio_reach();
+ 	lck_mtx_lock(&darwin_smmu_lock);
+ 	ok = shared_get(1);
+ 	lck_mtx_unlock(&darwin_smmu_lock);
+@@ -616,6 +1036,17 @@ static volatile uint32_t written_done, underflows, write_errors;
+ static bool
+ events(uint8_t service, __unused uint16_t port, uint32_t opcode, uint32_t token, const uint32_t *payload, uint32_t length)
+ {
++	if (reach && opcode == REACH_WRITE_DONE && (token & WRITE_TOKEN)) {
++		/* the write's DONE (DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2), from the endpoint module's own port -- a
++		 * service no APR one ever was, and the check below dropped every one of them, so the feeder waited forever.
++		 * The payload: {address low, high, handle, size, data status, ...}: the status 0 is RENDERED */
++		if (length >= 20 && payload[4] != 0) {
++			OSIncrementAtomic((volatile SInt32 *)&write_errors);
++		}
++		OSIncrementAtomic((volatile SInt32 *)&written_done);
++		OSBitOrAtomic(1u << (token & 31), &returned);
++		return true;
++	}
+ 	if (service != APR_SVC_ASM) {
+ 		return false;
+ 	}
+@@ -729,6 +1160,261 @@ stream_off(void)
+ 	}
+ }
+ 
++/* ---- AudioReach's: the graph brought up, written to, and stopped -------------------------------------- */
++
++/* One period written to the endpoint module's own port: eleven words {address, handle, size} and zeros to the end, fire
++ * and forget -- no answer is waited for: the DONE comes back as an event and is matched by the token (WRITE_TOKEN | the
++ * period).  The address is the period's as the DSP is to know it, with the manager's handle of the map it is in. */
++static bool
++reach_period_write(unsigned period)
++{
++	uint32_t w[11] = { 0 };
++	uint64_t at = buffer_address + 4096 * period;     /* the periods sit at a 4 KB stride, as period_fill() lays them */
++
++	w[0] = (uint32_t)at;
++	w[1] = (uint32_t)(at >> 32);
++	w[2] = reach_map_handle;
++	w[3] = PERIOD_BYTES;
++	darwin_adsp_gpr_dest_port = (uint32_t)REACH_IID_PLAY_SHMEM;
++	return darwin_adsp_gpr(REACH_SRC_PORT, WRITE_TOKEN | period, REACH_WRITE, w, sizeof(w), 0, NULL);
++}
++
++/*
++ * The whole playback on a DSP that speaks AudioReach: the periods mapped, the sink's subgraph and the stream's opened
++ * and configured, both started, and the first period written -- the graph is started and fed at once: a started graph
++ * that no data ever reached has died on the DSP about two minutes in, twice (the main kernel's port).  The sound's pins
++ * are taken before this (pins_on()), as they must be: the engine starts into unmuxed pins otherwise.
++ *
++ * boot-arg sound_step=N: the bring-up stops after its Nth step, and the run ends there -- for a phone that does not live
++ * through all of it, to tell which step it does not live through:
++ *   1, 2   after the sink's open and its interface      3   after the stream's open and its configurations
++ *   4      both subgraphs prepared, nothing started     5   both started, no data written
++ *   6      the first period written, the amplifiers never touched
++ */
++static bool
++afe_reach_on(void)
++{
++	static const struct reach_mod speaker_mods[] = {
++		{ 0x0700100a, REACH_IID_SPK_I2S, 1, 0 },                  /* the I2S sink: this phone's own backend configuration names
++									 * MI2S-LPAIF-RX-SECONDARY (48 kHz, 2 channels, 32 bits) as its one external
++									 * device -- ONE INPUT PORT for the play graph's last link */
++	};
++	static const struct reach_mod play_mods[] = {
++		/* the write endpoint with ONE INPUT PORT, left unconnected in the links: the firmware's own making of it verifies
++		 * "1 == max_input_ports" and that the port is external -- the GPR client's data rides in through it.  With no input
++		 * port declared the module is made broken (its handle has no data queue) and every data command is refused "no
++		 * memory" FROM THE MODULE PORT */
++		{ 0x07001000, REACH_IID_PLAY_SHMEM, 1, 1 },               /* the shared-memory write endpoint */
++		{ 0x07001005, REACH_IID_PLAY_DEC, 1, 1 },                 /* the PCM decoder */
++		{ 0x07001003, REACH_IID_PLAY_CNV, 1, 1 },                 /* the PCM converter */
++		{ 0x07001002, REACH_IID_PLAY_VOL, 1, 1 },                 /* the volume control */
++		{ 0x07001015, REACH_IID_PLAY_MFC, 1, 1 },                 /* the multi-format converter */
++		{ 0x0700101a, REACH_IID_PLAY_LOG, 1, 1 },                 /* the data logger: the chain's terminator */
++	};
++	static const struct reach_link play_links[] = {
++		{ REACH_IID_PLAY_SHMEM, REACH_IID_PLAY_DEC },
++		{ REACH_IID_PLAY_DEC, REACH_IID_PLAY_CNV },
++		{ REACH_IID_PLAY_CNV, REACH_IID_PLAY_VOL },
++		{ REACH_IID_PLAY_VOL, REACH_IID_PLAY_MFC },
++		{ REACH_IID_PLAY_MFC, REACH_IID_PLAY_LOG },
++		{ REACH_IID_PLAY_LOG, REACH_IID_SPK_I2S },                /* across the subgraphs, from the chain's end */
++	};
++	struct darwin_apr_answer answer;
++	uint32_t at, step = 0;
++
++	PE_parse_boot_argn("sound_step", &step, sizeof(step));
++	reach_link_port = 1;
++
++	/* 1. the periods mapped for the DSP: the map's payload rides BARE behind the GPR header (no command wrapper -- the
++	 *    set-parameters alone are wrapped; the wrapper here was the bad parameter) */
++	rb_at = 0;
++	bzero(rb, sizeof(rb));
++	rb_put16(3); rb_put16(1); rb_put32(0);
++	/* The same DSP address the writes carry (K90: dsp_address; the former dodge port:
++	 * buffer_address), stream bits included: mapping buffer_phys while writing buffer_address
++	 * names two different SMMU views. */
++	rb_put32((uint32_t)buffer_address);
++	rb_put32((uint32_t)(buffer_address >> 32));
++	rb_put32(BUFFER_BYTES);
++	darwin_adsp_gpr_dest_port = GPR_PORT_APM;
++	if (!reach_command("the periods mapped (the manager's memory map)", REACH_OP_MEM_MAP, rb, rb_at, REACH_OP_MEM_MAP_DONE,
++	    REACH_WAIT_MS, &answer)) {
++		return false;
++	}
++	reach_map_handle = answer.words[0];
++	say("sound: the periods are the DSP's handle %#x (kept for the writes)\n", reach_map_handle);
++
++	/* 2. the speaker's subgraph: the sink alone.  Its refusal does not abort: the stream's open and the steps go on, so
++	 *    one round shows every verdict */
++	(void)reach_graph_open("the speaker's subgraph (the I2S sink)", REACH_SG_SPEAKER, 1, speaker_mods, 1, NULL, 0);
++
++	/* 3. the sink's interface: the three parameters in one command */
++	rb_reset();
++	at = rb_param_begin(REACH_IID_SPK_I2S, 0x08001019);
++	rb_put32(0); rb_put32(1); rb_put16(2); rb_put16(1);
++	rb_param_end(at);
++	at = rb_param_begin(REACH_IID_SPK_I2S, 0x08001018);
++	rb_put32(1);
++	rb_param_end(at);
++	at = rb_param_begin(REACH_IID_SPK_I2S, 0x08001017);
++	rb_put32(RATE); rb_put16(32); rb_put16(REACH_CHANNELS); rb_put32(1);
++	rb_param_end(at);
++	if (!reach_send("the sink's interface (48 kHz, 32-bit, stereo)", REACH_OP_SET_CFG, 0, NULL)) {
++		return false;
++	}
++	if (step == 1 || step == 2) {
++		say("sound: STEP %u: the flow stops here, after the sink's open and its interface config\n", step);
++		return false;
++	}
++
++	/* 4. the stream's subgraph: opened ONCE, with K90's exact link ports -- the "whole" attempt (link ports 1) was refused,
++	 *    its cleanup was refused too, and the retry on the SAME subgraph id left the endpoint in a broken state that the
++	 *    write crashed on: going straight to the form that is accepted, first time, leaves a clean graph */
++	reach_link_port = 2;
++	if (!reach_graph_open("the stream's subgraph (K90's ports, first and only)", REACH_SG_PLAY, 2, play_mods, 6, play_links, 6)) {
++		reach_link_port = 1;
++		return false;
++	}
++	reach_link_port = 1;
++
++	/* 5. the endpoint's PCM input -- TO THE MODULE'S OWN PORT, the one difference from every earlier round: K90 and
++	 *    Linux both hand the write endpoint's input format to the module itself, not to the manager, whose answers to
++	 *    the out-of-band form never proved the module heard it.  Without its input format the endpoint has nothing to
++	 *    size its buffers with, and every write meets "no memory". */
++	rb_reset();
++	at = rb_param_begin(REACH_IID_PLAY_SHMEM, 0x0800100c);
++	rb_put32(1); rb_put32(0x09001000); rb_put32(18);
++	rb_put32(RATE);
++	rb_put16(16); rb_put16(1); rb_put16(16); rb_put16(15);
++	rb_put16(1); rb_put16(REACH_CHANNELS);
++	rb_put8(1); rb_put8(2);
++	rb_param_end(at);
++	rb_cmd_end();
++	darwin_adsp_gpr_dest_port = REACH_IID_PLAY_SHMEM;
++	if (!reach_command("the endpoint's PCM input (to the module's own port)", REACH_OP_SET_CFG, rb, rb_at, 0, REACH_WAIT_MS,
++	    NULL)) {
++		return false;
++	}
++
++	/* 6. the decoder's and the converter's formats (the converter widens to the 32-bit slots) */
++	rb_reset();
++	{
++		const uint32_t iids[] = { REACH_IID_PLAY_DEC, REACH_IID_PLAY_CNV };
++
++		for (unsigned i = 0; i < 2; i++) {
++			const uint16_t width = iids[i] == REACH_IID_PLAY_CNV ? 32u : 16u;
++			const uint16_t interleaved = iids[i] == REACH_IID_PLAY_CNV ? 3u : 1u;
++
++			at = rb_param_begin(iids[i], 0x08001008);
++			rb_put32(1); rb_put32(0x09001000); rb_put32(18);
++			rb_put16(width); rb_put16(1); rb_put16(width); rb_put16(width - 1u);
++			rb_put16(1); rb_put16(interleaved); rb_put16(0); rb_put16(REACH_CHANNELS);
++			rb_put8(1); rb_put8(2);
++			rb_param_end(at);
++		}
++	}
++	if (!reach_send("the decoder's and the converter's formats", REACH_OP_SET_CFG, 0, NULL)) {
++		return false;
++	}
++	if (step == 3) {
++		say("sound: STEP 3: the flow stops here, after the stream's open and its configs\n");
++		return false;
++	}
++
++	/* 7. both subgraphs prepared, the device's first (AGM's own order) */
++	if (!reach_graph_cmd("the speaker's subgraph prepared", REACH_OP_GRAPH_PREPARE, REACH_SG_SPEAKER, REACH_WAIT_MS) ||
++	    !reach_graph_cmd("the stream's subgraph prepared", REACH_OP_GRAPH_PREPARE, REACH_SG_PLAY, REACH_WAIT_MS)) {
++		return false;
++	}
++	if (step == 4) {
++		say("sound: STEP 4: the flow stops here, both subgraphs prepared, nothing started\n");
++		return false;
++	}
++
++	/* 8. the interface's bit clock voted through the PRM before anything starts driving it: nobody else asks for it
++	 *    here -- the write that starts the real data flow may be faulting the DSP on an unvoted clock.  PARAM_ID_RSC_AUDIO_HW_CLK,
++	 *    one clock: SEC_MI2S_IBIT (3) at 3.072 MHz (48 kHz x 64) */
++	rb_reset();
++	at = rb_param_begin(2, 0x0800102c);
++	rb_put32(1);                       /* one clock id */
++	rb_put32(3);                       /* LPASS_CLK_ID_SEC_MI2S_IBIT */
++	rb_put32(RATE * 64);               /* 3.072 MHz */
++	rb_put32(1);                       /* attribute COUPLE_NO */
++	rb_put32(0);                       /* root default */
++	rb_param_end(at);
++	rb_cmd_end();                      /* the wrapper's size too: without it the same stale-size bug that made every graph
++	                                      * open vacuous refused this command with a bad parameter */
++	darwin_adsp_gpr_dest_port = GPR_PORT_PRM;
++	(void)reach_command("the secondary MI2S bit clock voted (the PRM)", REACH_OP_PRM_REQUEST, rb, rb_at, REACH_OP_PRM_REQUESTED,
++	    1500, NULL);
++	/* the LPASS macro and dcodec hardware cores: Android's audio votes them before anything drives the island -- the
++	 * same request, PARAM_ID_RSC_HW_CORE */
++	{
++		/* boot-arg sound_hwcore=0: on a DSP that speaks AudioReach, the two hardware cores of the audio island are not asked
++		 * for before the graph starts (they are by default) */
++		uint32_t hwcore = 1;
++		static const uint32_t cores[2] = { 0x1, 0x2 };
++
++		PE_parse_boot_argn("sound_hwcore", &hwcore, sizeof(hwcore));
++		for (unsigned i = 0; i < 2 && hwcore; i++) {
++			rb_reset();
++			at = rb_param_begin(2, 0x08001032u);
++			rb_put32(cores[i]);
++			rb_param_end(at);
++			rb_cmd_end();
++			(void)reach_command(i == 0 ? "the LPASS macro hw core voted (the PRM)" : "the LPASS dcodec hw core voted (the PRM)",
++			    REACH_OP_PRM_REQUEST, rb, rb_at, REACH_OP_PRM_REQUESTED, 1500, NULL);
++		}
++	}
++
++	/* 9. the starts, ALWAYS before the first write: the graph starts and is fed within milliseconds */
++	if (!reach_graph_cmd("the speaker's subgraph started", REACH_OP_GRAPH_START, REACH_SG_SPEAKER, REACH_WAIT_MS) ||
++	    !reach_graph_cmd("the stream's subgraph started", REACH_OP_GRAPH_START, REACH_SG_PLAY, REACH_WAIT_MS)) {
++		return false;
++	}
++	if (step == 5) {
++		say("sound: STEP 5: the flow stops here, both subgraphs started, no data written\n");
++		return false;
++	}
++
++	/* 10. the first write: the periods are silence (the window was made so), and the amplifiers are not on yet */
++	{
++		bool written = reach_period_write(0);
++
++		say("sound: the first period %s\n", written ? "written (fire and forget)" : "could NOT be sent");
++		if (step == 6) {
++			say("sound: STEP 6: the flow stops here, the first period WRITTEN, the amplifiers never touched\n");
++			return false;
++		}
++		if (!written) {
++			return false;
++		}
++	}
++	say("sound: THE AUDIOREACH PLAYBACK RUNS: the sink and the stream are open and fed\n");
++	return true;
++}
++
++/*
++ * The graph stopped at the run's end, both subgraphs, the stream's first: stopped, with nothing left feeding it, a graph
++ * has died on the DSP about two minutes in -- and on a phone whose DSP stays up for the battery's sake after the sound's,
++ * that death would be the battery manager's too.  Best effort: a stop that is refused or not answered is said, and gone
++ * on with (boot-arg sound_off=0: not asked at all).
++ */
++static void
++reach_graph_off(void)
++{
++	if (!reach_graph_up) {
++		return;
++	}
++	reach_graph_up = false;
++	if (!reach_stop_at_end) {
++		say("sound: the graph is left running (sound_off=0)\n");
++		return;
++	}
++	(void)reach_graph_cmd("the stream's subgraph stopped", REACH_OP_GRAPH_STOP, REACH_SG_PLAY, 500);
++	(void)reach_graph_cmd("the speaker's subgraph stopped", REACH_OP_GRAPH_STOP, REACH_SG_SPEAKER, 500);
++}
++
+ /* ---- the test tone ----------------------------------------------------------------------------------- */
+ 
+ /* 1 kHz at 48 kHz, -20 dBFS (a peak of 3277): one cycle */
+@@ -743,14 +1429,17 @@ static uint32_t tone_at;
+ static void
+ period_fill(unsigned period, bool silent)
+ {
+-	int16_t *samples = (int16_t *)(buffer + 4096 * period);
++	int16_t *samples = reach ? shadow + PERIOD_FRAMES * 2 * period : (int16_t *)(buffer + 4096 * period);
+ 
+ 	for (unsigned frame = 0; frame < PERIOD_FRAMES; frame++) {
+ 		int16_t sample = silent ? 0 : tone[tone_at++ % 48];
+-
+ 		samples[2 * frame] = sample;
+ 		samples[2 * frame + 1] = sample;
+ 	}
++	if (reach) {
++		copy_to_window(period, pad_shift);     /* (the test tone is under the pad too: the amplifiers are at Android's own level) */
++		return;
++	}
+ 	/* the DSP reads memory, not our caches */
+ 	darwin_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
+ }
+@@ -761,6 +1450,11 @@ period_write(unsigned period)
+ 	uint32_t write[8] = { (uint32_t)(buffer_address + 4096 * period), (uint32_t)((buffer_address + 4096 * period) >> 32),
+ 		              map_handle, PERIOD_BYTES, period, 0, 0, 0 };
+ 
++	if (reach) {
++		/* the write goes to AudioReach's endpoint on this DSP: none of the old services is there -- its opcode went into
++		 * the void, and no DONE ever came back (the main kernel's port) */
++		return reach_period_write(period);
++	}
+ 	return darwin_adsp_apr(APR_SVC_ASM, STREAM_PORT, WRITE_TOKEN | period, ASM_DATA_CMD_WRITE_V2, write, sizeof(write), 0, NULL);
+ }
+ 
+@@ -938,7 +1632,7 @@ guard_say(const char *when, bool quiet)
+ static void
+ period_fill_darwin(unsigned period)
+ {
+-	int16_t *samples = (int16_t *)(buffer + 4096 * period);
++	int16_t *samples = reach ? shadow + PERIOD_FRAMES * 2 * period : (int16_t *)(buffer + 4096 * period);
+ 	uint32_t tail = ring_tail, available = ring_head - tail, n = available < PERIOD_FRAMES ? available : PERIOD_FRAMES;
+ 	uint32_t kept = cut_off ? 0 : n;
+ 
+@@ -968,6 +1662,12 @@ period_fill_darwin(unsigned period)
+ 		darwin_audio_record_fed(samples, kept);
+ 	}
+ 	guard_periods++;
++	if (reach) {
++		/* under the pad (boot-arg sound_pad=N: the default one shift, 6 dB): the amplifiers stay at Android's own level on a
++		 * DSP that speaks AudioReach, so Darwin's level is kept under it here, with the guard's */
++		copy_to_window(period, pad_shift);
++		return;
++	}
+ 	darwin_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
+ }
+ 
+@@ -1120,11 +1820,13 @@ watch(void)
+ 						given_up = true;
+ 					}
+ 				}
+-			} else if (on && !darwin_speaker_volume(below + extra, 1)) {
++			} else if (on && !reach && !darwin_speaker_volume(below + extra, 1)) {
+ 				give_up();
+ 				on = false;
+ 				given_up = true;
+ 			} else if (!given_up) {
++				/* (on a DSP that speaks AudioReach the amplifiers are not asked for less when Darwin's volume changes: they stay
++				 * at Android's own level there, and the pad and the guard alone hold Darwin's level under it) */
+ 				guard_level(below + extra);
+ 			}
+ 		}
+@@ -1223,8 +1925,14 @@ take_down(void)
+ 	if (running && !taken_down) {
+ 		taken_down = true;
+ 		darwin_speaker_stop();
+-		stream_off();
+-		afe_off();
++		if (reach) {
++			/* the graph is stopped, and nothing of the old services' is asked: stream_off() and afe_off() are their commands,
++			 * and on a DSP that speaks AudioReach there is none of them to hear */
++			reach_graph_off();
++		} else {
++			stream_off();
++			afe_off();
++		}
+ 		pins_off();
+ 		lck_mtx_lock(&darwin_smmu_lock);
+ 		shared_put(0);
+@@ -1235,6 +1943,15 @@ take_down(void)
+ 	lck_mtx_unlock(&sound_lock);
+ }
+ 
++/* The run held for sound_secs (sound=1), or until it is ending. */
++static void
++hold_for_sound_secs(void)
++{
++	/* (the run's end waits for this under sound_lock: it is not held past it) */
++	for (uint64_t ms = 0; ms < seconds * 1000ull && !stopping; ms += 10) {
++		sleep_ms(10);
++	}
++}
+ #define ACF_MOST        (4u << 20)      /* the POCO X5 Pro's has 60 KB */
+ 
+ static void
+@@ -1272,24 +1989,37 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
+ 		ok = false;
+ 		darwin_adsp_apr_events(events);
+ 	}
+-	announce("the TDM pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them");
+-	pins_on();
+-	if (!afe_on()) {
+-		goto out;
+-	}
+-	sleep_ms(20);
+-	say("sound: %s\n", tdm_clock_runs() ? "THE TDM CLOCK AND FRAME SYNC RUN at the pins" :
+-	    "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
+-	if (level == 1) {
+-		/* (the run's end waits for this under sound_lock: it is not held past it) */
+-		for (uint64_t ms = 0; ms < seconds * 1000ull && !stopping; ms += 10) {
+-			sleep_ms(10);
++	if (reach) {
++		/* the sound's pins: the interface's, and the amplifiers' enables where the board names them -- "the speaker bus's
++		 * pins FIRST: without them the DSP's engine starts into unmuxed pins and dead amplifiers" (the main kernel's port) */
++		announce("the sound's pins (the board's speaker { }) to the interface, as Android's active state has them");
++		pins_on();
++		if (level == 1) {
++			hold_for_sound_secs();
++			ok = true;
++			goto out;
++		}
++		if (!afe_reach_on()) {
++			goto out;
++		}
++		reach_graph_up = true;
++	} else {
++		announce("the TDM pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them");
++		pins_on();
++		if (!afe_on()) {
++			goto out;
++		}
++		sleep_ms(20);
++		say("sound: %s\n", tdm_clock_runs() ? "THE TDM CLOCK AND FRAME SYNC RUN at the pins" :
++		    "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
++		if (level == 1) {
++			hold_for_sound_secs();
++			ok = true;
++			goto out;
++		}
++		if (!stream_on()) {
++			goto out;
+ 		}
+-		ok = true;
+-		goto out;
+-	}
+-	if (!stream_on()) {
+-		goto out;
+ 	}
+ 	if (level == 4) {
+ 		thread_t feeder;
+@@ -1360,6 +2090,11 @@ darwin_sound_dsp_up(void)
+ 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
+ 		return;
+ 	}
++	if (reach_begun) {
++		/* asked more than once in a run: a second thread over the same blocks and the same SMMU context tore one down under
++		 * the other's writes (the data abort in space_off, on the phone the AudioReach graph was brought up on) */
++		return;
++	}
+ 	if (!darwin_board_has(DARWIN_HAS_SPEAKER_AW88261)) {
+ 		/* what the DSP is told here is for those amplifiers and their wiring */
+ 		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
+@@ -1372,6 +2107,26 @@ darwin_sound_dsp_up(void)
+ 		return;
+ 	}
+ 	tlmm.phys = darwin_board()->pins.tlmm;
++	reach = darwin_adsp_audio_reach();
++	if (reach) {
++		/* boot-arg sound_pad=N: on a DSP that speaks AudioReach, a fixed pad on everything that goes to the speakers, N shifts
++		 * of 6 dB (default 1; 0: none; at most 3) -- the amplifiers stay at Android's own level there (speaker { } playing),
++		 * and the DSP is not asked for less: this, with the guard's, is where Darwin's level is kept under it */
++		PE_parse_boot_argn("sound_pad", &pad_shift, sizeof(pad_shift));
++		if (pad_shift > 3) {
++			pad_shift = 3;
++		}
++		/* boot-arg sound_off=0: on a DSP that speaks AudioReach, the graph is not stopped when the sound's run ends (it is
++		 * by default: a graph left started with nothing feeding it has died on the DSP about two minutes in) */
++		PE_parse_boot_argn("sound_off", &reach_stop_at_end, sizeof(reach_stop_at_end));
++		say("sound: this DSP's audio services are AudioReach's (adsp { } audio = \"apm\"): the sound goes through a graph of ours, "
++		    "told over GPR, out of the shared memory\n");
++		if (level >= 2 && darwin_board()->ipc.smem == 0) {
++			say("sound: disabled: the SoC file does not say where the shared memory is (ipc { } smem)\n");
++			level = 0;
++			return;
++		}
++	}
+ 	if (level > 4) {
+ 		level = 4;
+ 	}
+@@ -1398,6 +2153,7 @@ darwin_sound_dsp_up(void)
+ 		seconds = 3;            /* the test tone: three seconds at most */
+ 	}
+ 	running = true;
++	reach_begun = true;
+ 	if (kernel_thread_start(sound_thread, NULL, &thread) != KERN_SUCCESS) {
+ 		running = false;
+ 		say("sound: no thread\n");
+diff --git a/drivers/sound/speaker.c b/drivers/sound/speaker.c
+--- a/drivers/sound/speaker.c
++++ b/drivers/sound/speaker.c
+@@ -2,6 +2,16 @@
+  * The speakers: two Awinic AW88261 amplifiers. Their bus, addresses, interrupts and the pins of the
+  * sound are the board's speaker { }; nothing here is touched unless a boot-arg asks for it.
+  *
++ * What only some phones' amplifiers have is the board's too (speaker { }; none of it on the phone this was written
++ * for): a reset pin each (resets), pulsed before anything else; the chip's ID, when it is not the AW88261's (chip);
++ * Android's own playing state of registers 0x04 and 0x05, read off the chips while Android played (playing), written
++ * as it is in place of the start's own sequence; one that may not answer, or refuse a write (tolerate-missing): given
++ * up on, the other plays alone, where otherwise both are powered down; and a bit clock that comes with the DSP's
++ * first samples, not with the port's start (clock-with-samples): then a missing clock is no fault, and the PLL and
++ * the status are not waited for.  (The OnePlus 13: two AW88230, whose configuration file is the aw88461's -- the same
++ * family, its register lists ending with 0xff --; the driver's volume formula, fed eighths of a dB, encoded other
++ * levels entirely on them, and "unmuting" by the bit math muted them instead.)
++ *
+  * On the phone it was written for, each speaker has an amplifier of its own, an Awinic AW88261 (chip ID 0x2113, a "smart PA"),
+  * set up over I2C -- the bus of the SoC's serial engine 3, GPIO 12 data and 13 clock, on which
+  * Android's device tree and its running kernel have these two and nothing else -- and fed by
+@@ -128,10 +138,20 @@ show_pins(void)
+ 		show_pin(darwin_board()->speaker.sound_pin[i], sound[i]);
+ 	}
+ 	for (unsigned i = 0; i < 2; i++) {
+-		char what[40];
++		char what[48];
+ 
+-		snprintf(what, sizeof(what), "the amplifier %#x's interrupt", darwin_board()->speaker.address[i]);
+-		show_pin(darwin_board()->speaker.interrupt[i], what);
++		if (darwin_board()->speaker.interrupt[i] != 0) {
++			snprintf(what, sizeof(what), "the amplifier %#x's interrupt", darwin_board()->speaker.address[i]);
++			show_pin(darwin_board()->speaker.interrupt[i], what);
++		}
++		if (darwin_board()->speaker.enable[i] != 0) {
++			snprintf(what, sizeof(what), "the amplifier %#x's enable", darwin_board()->speaker.address[i]);
++			show_pin(darwin_board()->speaker.enable[i], what);
++		}
++		if (darwin_board()->speaker.reset[i] != 0) {
++			snprintf(what, sizeof(what), "the amplifier %#x's reset", darwin_board()->speaker.address[i]);
++			show_pin(darwin_board()->speaker.reset[i], what);
++		}
+ 	}
+ }
+ 
+@@ -293,7 +313,7 @@ struct amplifier {
+ 	uint8_t address;
+ 	unsigned device;                /* the file's device number for it (Android's sound-channel) */
+ 	char where[20];                 /* for the log: "0x35, slot 0" */
+-	uint16_t profile[64][2];        /* register, value */
++	uint16_t profile[96][2];        /* register, value (the aw88461's own profile carries 75) */
+ 	unsigned count;
+ 	uint16_t sysctrl;               /* what the profile has for 0x04, 0x08 and 0x05 */
+ 	uint16_t i2sctrl3;
+@@ -301,6 +321,7 @@ struct amplifier {
+ 	uint16_t volume;                /* where it is now */
+ 	uint16_t volume_high;           /* the profile's bits 15:10 of 0x05, which the volume leaves as they are */
+ 	bool prepared, started;
++	bool missing;                   /* given up on (speaker { } tolerate-missing): it did not answer, or refused a write -- its brother plays alone */
+ 	bool down_pending;              /* told to power down, and not yet read back so: tried again (stop, quiesce) */
+ 	unsigned down_tries;
+ 	/* the monitor's tables (from the file) and what was last seen */
+@@ -317,6 +338,13 @@ static struct amplifier amplifiers[2] = {
+ };
+ static bool broken;                     /* something went wrong: both are powered down (or that is tried again), nothing more is done */
+ 
++/* What the board's speaker { } says of this phone's amplifiers beyond their bus (taken by wired()): all of it as the
++ * phone the driver was written for has them, where the board says nothing else. */
++static uint16_t chip_id = AW_ID_AW88261;        /* the ID the chips answer with */
++static uint16_t playing[2];                     /* Android's own playing state of 0x04 and 0x05: written as they are; 0: the driver's sequence */
++static bool tolerate_missing;                   /* one may not answer, or refuse a write: given up on, the other plays alone */
++static bool clock_with_samples;                 /* the bit clock comes with the DSP's first samples, not with the port's start */
++
+ /* The board's speaker { } taken: the bus's pins, each amplifier's address. False if the board file has none. */
+ static bool
+ wired(void)
+@@ -332,9 +360,26 @@ wired(void)
+ 		amplifiers[i].address = b->speaker.address[i];
+ 		snprintf(amplifiers[i].where, sizeof(amplifiers[i].where), "%#x, slot %u", amplifiers[i].address, i);
+ 	}
++	chip_id = b->speaker.chip != 0 ? b->speaker.chip : AW_ID_AW88261;
++	playing[0] = b->speaker.playing[0];
++	playing[1] = b->speaker.playing[1];
++	tolerate_missing = b->speaker.tolerate_missing;
++	clock_with_samples = b->speaker.clock_with_samples;
+ 	return true;
+ }
+ 
++/* Whether the board names PIN one of the audio island's EGPIOs (speaker { } egpios). */
++static bool
++is_egpio(unsigned pin)
++{
++	for (unsigned e = 0; e < 4 && e < darwin_board()->speaker.egpio_count; e++) {
++		if (darwin_board()->speaker.egpio[e] == pin) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ static uint32_t
+ le32(const uint8_t *p)
+ {
+@@ -453,7 +498,10 @@ acf_profiles(const uint8_t *acf, uint64_t size)
+ 			acf_monitor(device, acf + offset, (uint64_t)offset + length <= size ? length : 0);
+ 			continue;
+ 		}
+-		if (kind != ACF_DATA_REGISTERS || profile != ACF_PROFILE_MUSIC || strcmp(name, "aw88261") != 0) {
++		/* (the aw88461's file is the same family's and register layout's -- the aw88395 map --: only the name and the
++		 * chip's own ID word differ) */
++		if (kind != ACF_DATA_REGISTERS || profile != ACF_PROFILE_MUSIC ||
++		    (strncmp(name, "aw88261", 7) != 0 && strncmp(name, "aw88461", 7) != 0)) {
+ 			continue;
+ 		}
+ 		for (unsigned i = 0; i < 2; i++) {
+@@ -468,7 +516,7 @@ acf_profiles(const uint8_t *acf, uint64_t size)
+ 		checksum = le32(block);
+ 		data_length = le32(block + 0x10);
+ 		count = le32(block + ACF_BLOCK_HEADER);
+-		if (ACF_BLOCK_HEADER + data_length > length || data_length != 4 + 4 * count || count > 64 ||
++		if (ACF_BLOCK_HEADER + data_length > length || data_length != 4 + 4 * count || count > 96 ||
+ 		    le32(block + 0x20) != 2 || le32(block + 0x24) != 2) {
+ 			say("speaker: device %u's Music profile is not a list of 16-bit registers (%u bytes, %u registers)\n", device,
+ 			    data_length, count);
+@@ -496,6 +544,9 @@ acf_profiles(const uint8_t *acf, uint64_t size)
+ 		for (unsigned r = 0; r < a->count; r++) {
+ 			uint16_t reg = a->profile[r][0], value = a->profile[r][1];
+ 
++			if (reg == 0xff) {
++				break;              /* the aw88461's list ends with 0xff, a marker not a register */
++			}
+ 			if (reg == AW_SYSCTRL) {
+ 				a->sysctrl = value;
+ 				have[0] = true;
+@@ -599,6 +650,37 @@ power_down_again(void)
+ 	powering_down = false;
+ }
+ 
++/*
++ * One amplifier given up on -- nobody answered, a byte was not acknowledged, one was not read back -- where the board
++ * says one may be so (speaker { } tolerate-missing): from then on nothing more is written to it or read of it, and
++ * its brother plays alone.  False where both are powered down for it, as on the phone the driver was written for.
++ * (On the OnePlus 13 the amplifier at 0x34 answers some writes and refuses others, and killing its brother over it
++ * kept silence.)
++ */
++static bool
++give_up_on(struct amplifier *a, const char *why)
++{
++	if (!tolerate_missing) {
++		return false;
++	}
++	if (!a->missing) {
++		say("speaker: the amplifier %s is given up on: %s -- the other plays alone\n", a->where, why);
++	}
++	a->missing = true;
++	return true;
++}
++
++/*
++ * The faults that end things: all of them -- but where the interface's clock comes with the DSP's first samples
++ * (speaker { } clock-with-samples), not the missing clock's: until the samples pour the amplifier honestly reports
++ * it has none (0x20), and powering everything down over it kept every tone silent on the OnePlus 13.
++ */
++static uint32_t
++faults_that_count(void)
++{
++	return clock_with_samples ? (uint32_t)(SYSST_FAULTS & ~SYSST_NOCLKS) : (uint32_t)SYSST_FAULTS;
++}
++
+ /* One register written, said and read back; false (and both powered down) if it did not stick. */
+ static bool
+ put(struct amplifier *a, uint8_t reg, uint16_t value)
+@@ -610,12 +692,16 @@ put(struct amplifier *a, uint8_t reg, uint16_t value)
+ 	}
+ 	if (!register_write(a->address, reg, value)) {
+ 		say("speaker: the amplifier %s: 0x%02x <- 0x%04x NOT ACKNOWLEDGED\n", a->where, reg, value);
+-		power_down_now("a write was not acknowledged");
++		if (!give_up_on(a, "a write was not acknowledged")) {
++			power_down_now("a write was not acknowledged");
++		}
+ 		return false;
+ 	}
+ 	if (!register_read(a->address, reg, &after)) {
+ 		say("speaker: the amplifier %s: 0x%02x <- 0x%04x, NOT READ BACK\n", a->where, reg, value);
+-		power_down_now("a register could not be read back");
++		if (!give_up_on(a, "a register could not be read back")) {
++			power_down_now("a register could not be read back");
++		}
+ 		return false;
+ 	}
+ 	say("speaker: the amplifier %s: 0x%02x <- 0x%04x, reads 0x%04x%s\n", a->where, reg, value, after, after == value ? "" :
+@@ -660,14 +746,21 @@ set_volume(struct amplifier *a, uint16_t volume)
+ {
+ 	uint16_t value;
+ 
+-	if (volume > VOLUME_LOWEST) {
+-		volume = VOLUME_LOWEST;
+-	}
+-	if (volume < a->volume_at) {
+-		volume = a->volume_at;  /* never louder than Android */
++	if (playing[1] != 0) {
++		/* the register exactly as Android's own playing state has it (speaker { } playing): the profile's own
++		 * volume -- the driver's formula with eighths-of-a-dB inputs produced encodings that decoded to other
++		 * levels entirely on the OnePlus 13's chips; the attenuation of what Darwin plays is the DSP's there */
++		value = playing[1];
++	} else {
++		if (volume > VOLUME_LOWEST) {
++			volume = VOLUME_LOWEST;
++		}
++		if (volume < a->volume_at) {
++			volume = a->volume_at;  /* never louder than Android */
++		}
++		/* (the other bits as the profile has them and as they were written: not read first, for a quick fade) */
++		value = (uint16_t)(a->volume_high | (volume / VOLUME_STEP) << 6 | volume % VOLUME_STEP);
+ 	}
+-	/* (the other bits as the profile has them and as they were written: not read first, for a quick fade) */
+-	value = (uint16_t)(a->volume_high | (volume / VOLUME_STEP) << 6 | volume % VOLUME_STEP);
+ 	if (broken || !put(a, AW_SYSCTRL2, value)) {
+ 		return false;
+ 	}
+@@ -701,6 +794,28 @@ darwin_speaker_prepare(const uint8_t *acf, uint64_t size)
+ 		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+ 	}
+ 	broken = false;
++	/* their reset pins, where the board says they have them (speaker { } resets): the driver's own pulse,
++	 * aw882xx_hw_reset() -- low a millisecond, high, two more -- before anything else, for an amplifier in reset
++	 * answers nobody (a pin merely driven high left one of the OnePlus 13's answering nobody in every round while its
++	 * brother lived).  A pin that is one of the audio island's EGPIOs (egpios) is the island's until the cfg's bit 12
++	 * claims it for this side: without that bit nothing written to the pin reaches it. */
++	for (unsigned i = 0; i < 2; i++) {
++		unsigned pin = darwin_board()->speaker.reset[i];
++
++		if (pin == 0) {
++			continue;
++		}
++		gpio_set(pin, false);        /* low: in reset (the level first, so that the pin never drives the other one) */
++		wr(GPIO_CFG(pin), PULL_UP | CFG_FUNCTION(0) | CFG_DRIVE_MA(8) | CFG_OUTPUT | (is_egpio(pin) ? 1u << 12 : 0));
++		wait_ms(1);
++		gpio_set(pin, true);         /* high: released */
++		wait_ms(2);
++	}
++	if (darwin_board()->speaker.reset[0] != 0 || darwin_board()->speaker.reset[1] != 0) {
++		wait_ms(20);                 /* the amplifiers' own boot */
++		say("speaker: the reset pins (gpio%u and gpio%u) pulsed and released, as the driver does it\n",
++		    darwin_board()->speaker.reset[0], darwin_board()->speaker.reset[1]);
++	}
+ 	say("speaker: the amplifiers are prepared as Android's driver prepares them; the I2C pins as found:\n");
+ 	show_pins();
+ 	if (!acf_profiles(acf, size)) {
+@@ -712,13 +827,25 @@ darwin_speaker_prepare(const uint8_t *acf, uint64_t size)
+ 		int icalk, vcalk;
+ 		uint16_t vcalb, ef_or = 0;
+ 
+-		if (!get(a, AW_ID, &id)) {
++		/* (the driver reads the ID with retries, seconds apart: where one may be given up on, the same patience
++		 * before it is -- on the OnePlus 13 the one at 0x34 came up slower than its brother every round) */
++		for (unsigned tries = 0; !get(a, AW_ID, &id); tries++) {
++			if (!tolerate_missing || tries >= 3) {
++				break;
++			}
++			say("speaker: the amplifier %s: the ID does not answer yet (try %u): asked again in a second\n", a->where, tries + 1);
++			wait_ms(1000);
++		}
++		if (!id) {
+ 			say("speaker: nobody at I2C address %#x: not powered, or not there\n", a->address);
+-			power_down_now("an amplifier does not answer");
+-			return false;
++			if (!give_up_on(a, "nobody answered")) {
++				power_down_now("an amplifier does not answer");
++				return false;
++			}
++			continue;
+ 		}
+ 		say("speaker: the amplifier %s: chip ID 0x%04x, %s\n", a->where, id, amplifier_name(id));
+-		if (id != AW_ID_AW88261) {
++		if (id != chip_id) {
+ 			return false;
+ 		}
+ 		if (!get(a, AW_EFRH4, &h4) || !get(a, AW_EFRH3, &h3) || !get(a, AW_EFRL4, &l4) || !get(a, AW_EFRL3, &l3)) {
+@@ -749,10 +876,13 @@ darwin_speaker_prepare(const uint8_t *acf, uint64_t size)
+ 			return false;
+ 		}
+ 		wait_ms(2);
+-		for (unsigned r = 0; r < a->count; r++) {
++		for (unsigned r = 0; !a->missing && r < a->count; r++) {
+ 			uint8_t reg = (uint8_t)a->profile[r][0];
+ 			uint16_t value = a->profile[r][1], now;
+ 
++			if (a->profile[r][0] == 0xff) {
++				break;              /* the list's end marker, not a register */
++			}
+ 			switch (reg) {
+ 			case AW_SYSINTM:
+ 				value = SYSINTM_DEFAULT;
+@@ -773,14 +903,19 @@ darwin_speaker_prepare(const uint8_t *acf, uint64_t size)
+ 				continue;
+ 			}
+ 			if (!put(a, reg, value)) {
+-				return false;
++				if (!a->missing) {
++					return false;
++				}
++				break;              /* given up on: its brother is configured alone */
+ 			}
+ 		}
+-		if (!put(a, AW_VSNTM1, vcalb) || !set_volume(a, VOLUME_LOWEST)) {
++		if (!a->missing && (!put(a, AW_VSNTM1, vcalb) || !set_volume(a, VOLUME_LOWEST))) {
+ 			return false;
+ 		}
+ 	}
+-	say("speaker: BOTH AMPLIFIERS ARE CONFIGURED as Android's Music profile has them: powered down, muted, at the lowest volume\n");
++	say("speaker: %s as Android's Music profile has them: powered down, muted, at the lowest volume\n",
++	    amplifiers[0].missing || amplifiers[1].missing ? "THE AMPLIFIER THAT ANSWERS IS CONFIGURED" :
++	    "BOTH AMPLIFIERS ARE CONFIGURED");
+ 	return true;
+ }
+ 
+@@ -791,22 +926,30 @@ darwin_speaker_start(void)
+ 	 * Both prepared, before either is started. A preparing that stopped at the second (another chip there, its fuses
+ 	 * not read) leaves the first prepared and not broken: asked to start, the first would be powered up and unmuted,
+ 	 * and the second's "not prepared" would then end it with false -- the first left running and unmuted, nothing
+-	 * powered down, by a start that says it did not start.
++	 * powered down, by a start that says it did not start.  (One given up on, where the board lets one be, is not
++	 * prepared: it is skipped, and its brother is started alone.)
+ 	 */
+-	if (broken || !amplifiers[0].prepared || !amplifiers[1].prepared) {
++	if (broken || (!amplifiers[0].prepared && !amplifiers[0].missing) || (!amplifiers[1].prepared && !amplifiers[1].missing)) {
+ 		return false;
+ 	}
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		struct amplifier *a = &amplifiers[i];
+ 		uint16_t status = 0, interrupts = 0;
++		uint32_t faults = faults_that_count();
+ 		unsigned tries;
+ 
++		if (a->missing) {
++			continue;
++		}
+ 		if (broken || !a->prepared) {
+ 			return false;
+ 		}
+ 		say("speaker: the amplifier %s: power-down off\n", a->where);
+ 		a->started = true;
+ 		if (!sysctrl(a, SYSCTRL_PWDN, false)) {
++			if (a->missing) {
++				continue;
++			}
+ 			return false;
+ 		}
+ 		wait_ms(2);
+@@ -823,11 +966,19 @@ darwin_speaker_start(void)
+ 		say("speaker: the amplifier %s: status 0x%04x: its PLL %s\n", a->where, status, tries < STATUS_TRIES ?
+ 		    "IS LOCKED to the bit clock" : "DOES NOT LOCK: no clock?");
+ 		if (tries == STATUS_TRIES) {
+-			power_down_now("an amplifier's PLL does not lock");
+-			return false;
++			if (!clock_with_samples) {
++				power_down_now("an amplifier's PLL does not lock");
++				return false;
++			}
++			/* not fatal where the clock comes with the DSP's first samples (its graph is started already): the
++			 * amplifier locks behind them -- a start held back for it kept every tone silent on the OnePlus 13 */
++			say("speaker: the amplifier %s: the PLL is waited for no longer -- the clock comes with the samples\n", a->where);
+ 		}
+ 		say("speaker: the amplifier %s: amplifier power-down off\n", a->where);
+ 		if (!sysctrl(a, SYSCTRL_AMPPD, false)) {
++			if (a->missing) {
++				continue;
++			}
+ 			return false;
+ 		}
+ 		wait_ms(1);
+@@ -841,25 +992,48 @@ darwin_speaker_start(void)
+ 			wait_ms(2);
+ 		}
+ 		say("speaker: the amplifier %s: status 0x%04x\n", a->where, status);
+-		if ((status & SYSST_FAULTS) != 0 || (status & SYSST_CHECK) != SYSST_CHECK) {
+-			power_down_now((status & SYSST_FAULTS) ? "an amplifier reports a fault" : "an amplifier's status is not as "
++		/* (where the clock comes with the samples, the missing clock is the start's own beginning: the other
++		 * faults still end it) */
++		if ((status & faults) != 0 || (!clock_with_samples && (status & SYSST_CHECK) != SYSST_CHECK)) {
++			power_down_now((status & faults) ? "an amplifier reports a fault" : "an amplifier's status is not as "
+ 			    "the driver wants it");
+ 			return false;
+ 		}
+-		if (!put(a, AW_I2SCTRL3, a->i2sctrl3) ||        /* the feedback on, as the profile has it */
++		if (playing[0] != 0) {
++			/* Android's own PLAYING state, as the board has it from the chips while Android played (speaker { }
++			 * playing): 0x04 and 0x05 as they were, and the feedback bit of 0x08 as Android has it */
++			if (!put(a, AW_SYSCTRL, playing[0]) || !put(a, AW_SYSCTRL2, playing[1]) ||
++			    !put(a, AW_I2SCTRL3, (uint16_t)(a->i2sctrl3 | I2SCTRL3_TXEN))) {
++				if (a->missing) {
++					continue;
++				}
++				return false;
++			}
++		} else if (!put(a, AW_I2SCTRL3, a->i2sctrl3) ||        /* the feedback on, as the profile has it */
+ 		    !sysctrl(a, SYSCTRL_ULS_HMUTE, false) || !sysctrl(a, SYSCTRL_HMUTE, false)) {
++			if (a->missing) {
++				continue;
++			}
+ 			return false;
+ 		}
+ 		if (!get(a, AW_SYSINT, &interrupts) || !get(a, AW_SYSINT, &interrupts) || !put(a, AW_SYSINTM, SYSINTM_DEFAULT)) {
++			if (a->missing) {
++				continue;
++			}
+ 			power_down_now("the interrupts could not be read");
+ 			return false;
+ 		}
+-		if (faulty(a, &status)) {
++		if (faulty(a, &status) && ((status & faults) != 0 || status == 0xffff)) {
+ 			say("speaker: the amplifier %s: status 0x%04x\n", a->where, status);
+ 			power_down_now("an amplifier reports a fault");
+ 			return false;
+ 		}
+-		say("speaker: THE AMPLIFIER %s RUNS, unmuted at the lowest volume (status 0x%04x)\n", a->where, status);
++		if (status & SYSST_NOCLKS) {
++			say("speaker: the amplifier %s: status 0x%04x: only the clock is missing -- it comes with the samples\n",
++			    a->where, status);
++		}
++		say("speaker: THE AMPLIFIER %s RUNS, %s (status 0x%04x)\n", a->where, playing[0] != 0 ?
++		    "in Android's own playing state" : "unmuted at the lowest volume", status);
+ 	}
+ 	return true;
+ }
+@@ -868,11 +1042,15 @@ bool
+ darwin_speaker_volume(uint32_t below, uint32_t step_ms)
+ {
+ 	uint16_t status;
++	uint32_t faults = faults_that_count();
+ 
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		struct amplifier *a = &amplifiers[i];
+ 		uint32_t target = below > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume_at + below;
+ 
++		if (a->missing) {
++			continue;
++		}
+ 		if (broken || !a->started) {
+ 			return false;
+ 		}
+@@ -890,6 +1068,9 @@ darwin_speaker_volume(uint32_t below, uint32_t step_ms)
+ 			struct amplifier *a = &amplifiers[i];
+ 			uint32_t target = below > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume_at + below, next;
+ 
++			if (a->missing) {
++				continue;
++			}
+ 			if (target > VOLUME_LOWEST) {
+ 				target = VOLUME_LOWEST;
+ 			}
+@@ -899,10 +1080,13 @@ darwin_speaker_volume(uint32_t below, uint32_t step_ms)
+ 			next = a->volume > target ? (a->volume - target > VOLUME_STEP ? (uint32_t)a->volume - VOLUME_STEP : target) :
+ 			    (target - a->volume > VOLUME_STEP ? (uint32_t)a->volume + VOLUME_STEP : target);
+ 			if (!set_volume(a, (uint16_t)next)) {
++				if (a->missing) {
++					continue;          /* given up on on the way: its brother keeps fading */
++				}
+ 				return false;
+ 			}
+ 			/* (a slow fade looks at the status after every step, a quick one once it is over) */
+-			if (step_ms >= 10 && faulty(a, &status)) {
++			if (step_ms >= 10 && faulty(a, &status) && ((status & faults) != 0 || status == 0xffff)) {
+ 				say("speaker: the amplifier %s: status 0x%04x\n", a->where, status);
+ 				power_down_now("an amplifier reports a fault");
+ 				return false;
+@@ -922,6 +1106,8 @@ darwin_speaker_volume(uint32_t below, uint32_t step_ms)
+ bool
+ darwin_speaker_healthy(void)
+ {
++	uint32_t faults = faults_that_count();
++
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		struct amplifier *a = &amplifiers[i];
+ 		uint16_t status;
+@@ -929,10 +1115,10 @@ darwin_speaker_healthy(void)
+ 		if (broken) {
+ 			return false;
+ 		}
+-		if (!a->started) {
++		if (a->missing || !a->started) {
+ 			continue;
+ 		}
+-		if (faulty(a, &status)) {
++		if (faulty(a, &status) && ((status & faults) != 0 || status == 0xffff)) {
+ 			say("speaker: the amplifier %s: status 0x%04x\n", a->where, status);
+ 			power_down_now("an amplifier reports a fault");
+ 			return false;
+@@ -974,7 +1160,7 @@ darwin_speaker_monitor(bool tell)
+ 		int t = 0, v = 0;
+ 		uint32_t less = 0;
+ 
+-		if (broken || !a->started) {
++		if (broken || a->missing || !a->started) {
+ 			continue;
+ 		}
+ 		if (!get(a, AW_VBAT, &vbat) || !get(a, AW_TEMP, &temp)) {
+@@ -1009,6 +1195,34 @@ darwin_speaker_monitor(bool tell)
+ 	return wanted;
+ }
+ 
++/* One amplifier stopped as Android's driver stops it.  False: it failed, and both are left as they are -- unless
++ * it was given up on on the way (a write refused), when its brother is stopped all the same. */
++static bool
++stop_one(struct amplifier *a)
++{
++	say("speaker: the amplifier %s is stopped as Android's driver stops it\n", a->where);
++	if (!sysctrl(a, SYSCTRL_ULS_HMUTE, true)) {
++		return a->missing;
++	}
++	while (a->volume < VOLUME_LOWEST) {
++		if (!set_volume(a, (uint16_t)(a->volume + VOLUME_STEP > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume +
++		    VOLUME_STEP))) {
++			return a->missing;
++		}
++		wait_ms(1);
++	}
++	if (!sysctrl(a, SYSCTRL_HMUTE, true) || !put(a, AW_I2SCTRL3, (uint16_t)(a->i2sctrl3 & ~I2SCTRL3_TXEN))) {
++		return a->missing;
++	}
++	wait_ms(1);
++	if (!sysctrl(a, SYSCTRL_AMPPD, true) || !sysctrl(a, SYSCTRL_PWDN, true)) {
++		return a->missing;
++	}
++	a->started = false;
++	say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
++	return true;
++}
++
+ void
+ darwin_speaker_stop(void)
+ {
+@@ -1019,29 +1233,12 @@ darwin_speaker_stop(void)
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		struct amplifier *a = &amplifiers[i];
+ 
+-		if (!a->started) {
+-			continue;
+-		}
+-		say("speaker: the amplifier %s is stopped as Android's driver stops it\n", a->where);
+-		if (!sysctrl(a, SYSCTRL_ULS_HMUTE, true)) {
+-			return;
+-		}
+-		while (a->volume < VOLUME_LOWEST) {
+-			if (!set_volume(a, (uint16_t)(a->volume + VOLUME_STEP > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume +
+-			    VOLUME_STEP))) {
+-				return;
+-			}
+-			wait_ms(1);
++		if (a->missing || !a->started) {
++			continue;           /* (one given up on is not written to: it is not known to answer) */
+ 		}
+-		if (!sysctrl(a, SYSCTRL_HMUTE, true) || !put(a, AW_I2SCTRL3, (uint16_t)(a->i2sctrl3 & ~I2SCTRL3_TXEN))) {
+-			return;
+-		}
+-		wait_ms(1);
+-		if (!sysctrl(a, SYSCTRL_AMPPD, true) || !sysctrl(a, SYSCTRL_PWDN, true)) {
++		if (!stop_one(a)) {
+ 			return;
+ 		}
+-		a->started = false;
+-		say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
+ 	}
+ }
+ 
+diff --git a/include/board/audio.h b/include/board/audio.h
+--- a/include/board/audio.h
++++ b/include/board/audio.h
+@@ -90,6 +90,24 @@ darwin_apr_status_name(uint32_t status)
+ }
+ void darwin_adsp_apr_events(darwin_apr_events_t handler);
+ 
++/*
++ * The audio services of the DSPs of the newer audio are AudioReach's, spoken to over GPR on the channel adsp_apps (drivers/soc/adsp.c:
++ * the board's adsp { } audio = "apm").  darwin_adsp_gpr() sends one command to one of their ports -- the manager's, or a module of the
++ * graph's own -- with the given token (0: one of its own) and, with wait_ms, waits for the packet that carries that token back, as
++ * darwin_adsp_apr() does; darwin_adsp_gpr_to() names the port in the call.  What is not waited for goes to the handler of events.
++ */
++extern uint32_t darwin_adsp_gpr_dest_port;      /* where darwin_adsp_gpr()'s next command goes: the manager's port, or a module's own */
++bool darwin_adsp_gpr(uint32_t source_port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length, uint32_t wait_ms,
++    struct darwin_apr_answer *answer);
++bool darwin_adsp_gpr_to(uint32_t source_port, uint32_t dest_port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
++    uint32_t wait_ms, struct darwin_apr_answer *answer);
++bool darwin_adsp_audio_reach(void);     /* whether this DSP's audio services are AudioReach's: the sound's path is then the graph's */
++bool darwin_adsp_alive(void);           /* the audio services are up and their channel open: asked before anything of the sound's is set up */
++/* a file of fw/ -- the small image's, the loader's, else the root's --, read whole into memory of the caller's: the speakers' configuration,
++ * the DSP's module registration; NULL: there is none.  Given back with darwin_adsp_fw_free() */
++const uint8_t *darwin_adsp_fw_file(const char *name, uint64_t *size);
++void darwin_adsp_fw_free(const uint8_t *data, uint64_t size);
++
+ void darwin_sound_dsp_up(void);        /* the DSP's audio services are up (adsp=1): boot-arg sound=N begins */
+ void darwin_sound_dsp_down(void);      /* before the DSP is shut down at the run's end: everything of the sound's stopped */
+ void darwin_sound_quiesce(void);       /* on a panic's way out: the amplifiers off, without sleeping */
+diff --git a/include/board/drivers.h b/include/board/drivers.h
+--- a/include/board/drivers.h
++++ b/include/board/drivers.h
+@@ -79,6 +79,10 @@ void darwin_pcie_stop(void);           /* ... and a radio on PCIe put back, if i
+ void darwin_ufs_close(void);           /* before the other processors are stopped: no read of the storage in flight from here on */
+ void darwin_pcie_quiesce(void);        /* a radio on PCIe: in reset, off, its votes withdrawn, if it was brought up */
+ void darwin_bt_uart_quiesce(void);
++bool darwin_bt_uart_on_rom(void);      /* the Bluetooth's controller is powered and not past its ROM: its firmware not taken yet (from
++                                        * darwin_bt_uart_init() to the identification's end): nothing of IPCC or of the PMIC's arbiter is
++                                        * to be read until it is -- a read then left it silent on its UART for the rest of the boot
++                                        * (the OnePlus 13) */
+ void darwin_ufs_quiesce(void);
+ void darwin_adreno_quiesce(void);
+ void darwin_wifi_quiesce(void);
+diff --git a/drivers/bluetooth/bt_uart.c b/drivers/bluetooth/bt_uart.c
+--- a/drivers/bluetooth/bt_uart.c
++++ b/drivers/bluetooth/bt_uart.c
+@@ -1010,6 +1010,21 @@ darwin_bt_uart_chip_held_by(bool (*held)(void))
+ 	chip_held_by = held;
+ }
+ 
++/*
++ * Whether the controller is on its ROM, or is a moment from being powered onto it: from this driver's start (darwin_bt_uart_init(), early
++ * among the drivers) to the identification's end, or its power-down.  What it lives on then is another driver's not to touch: on the
++ * OnePlus 13 (2026-11-25, the port on the common kernel's tree) a read of IPCC (drivers/soc/adsp.c's) or of the arbiter left it silent on
++ * its UART for the rest of the boot, powered afresh and with every supply voted anew -- a transfer of any driver's; with its firmware
++ * taken, the same reads left it answering.  So the drivers of IPCC ask this before their access (drivers/soc/adsp.c, drivers/net/pcie.c).
++ */
++static volatile unsigned int on_rom;
++
++bool
++darwin_bt_uart_on_rom(void)
++{
++	return on_rom != 0;
++}
++
+ /* Shared rollback: locks and sleeping are bypassed only at loader return. */
+ static void
+ bt_cleanup(void)
+@@ -1162,6 +1177,7 @@ darwin_bt_uart_quiesce(void)
+ {
+ 	returning = true;
+ 	bt_cleanup();
++	on_rom = 0;
+ 	returning = false;
+ }
+ 
+@@ -1325,6 +1341,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
+ 			goto failed;
+ 		}
+ 		darwin_say("bt-uart: identification complete; the firmware taken\n");
++		on_rom = 0;
+ 	} else {
+ 		darwin_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
+ 		if (!transmit(getver, sizeof(getver), TX_PATIENCE_US) || !wait_event(true)) {
+@@ -1350,7 +1367,9 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
+ 	darwin_say("bt-uart: bring-up stopped; powering down\n");
+ 	bt_cleanup();
+ 	board_bt_set_state(-1);
++	on_rom = 0;
+  done:
++	on_rom = mode == 2;         /* (a controller left to run its ROM -- bt=2 with no firmware to take -- stays one not to be touched) */
+ 	darwin_say("bt-uart: done\n");
+ 	thread_terminate(current_thread());
+ }
+@@ -1378,7 +1397,12 @@ darwin_bt_uart_init(void)
+ 		return;
+ 	}
+ 	board_bt_set_state(1);
++	/* Before the thread starts, not where it powers the controller: the other drivers' threads are begun beside this one.  From here to
++	 * the identification's end, or the power-down (darwin_bt_uart_on_rom()). */
++	on_rom = mode >= 1;
+ 	if (kernel_thread_start(bt_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
++	} else {
++		on_rom = 0;
+ 	}
+ }
+diff --git a/drivers/board/board.h b/drivers/board/board.h
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -178,6 +178,8 @@ struct darwin_board {
+ 		uint32_t apps;
+ 		/* the streams parts' DMA comes in on: ID and mask (the device tree's iommus); 0, 0: not said */
+ 		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2], sensors_stream[2], ipa_stream[2], ipa_uc_stream[2];
++		uint16_t audio_stream_2[2];     /* a second stream the audio DSP's reads of the sound may come in on (the dais' other
++		                                 * iommus): mapped by the sound's path on a DSP that speaks AudioReach; 0, 0: none */
+ 	} smmu;
+ 
+ 	/* the camera subsystem's blocks (soc: camera { }) */
+@@ -357,6 +359,17 @@ struct darwin_board {
+ 		uint8_t sound_pin[4];           /* the sound's own pins: bit clock, frame sync, data in, data out */
+ 		uint8_t sound_function;         /* which of those pins' functions is the sound's (the SoC's first MI2S: 1) */
+ 		uint8_t tdm;                    /* which of the SoC's TDM interfaces they are on: 0 the primary ... 4 the quinary */
++		/* what only some phones' amplifiers have (0: none): the sound's path on a DSP that speaks AudioReach wants the last two */
++		uint16_t chip;                  /* the ID the chips answer with, when it is not the AW88261's: the AW88230's 0x2308 */
++		uint8_t enable[2];              /* each one's enable pin (SD_N, active high): driven high with the sound's pins (drivers/sound/sound.c) */
++		uint8_t reset[2];               /* each one's reset pin: pulsed (low a millisecond, high) before anything else */
++		uint8_t sound_output[4];        /* the sound's pins that are outputs (1), as Android's active state has them */
++		uint8_t sound_output_said;      /* speaker { } says sound-outputs (all 0 is a value too: none of them is); 0: the driver's own */
++		uint8_t egpio_count;            /* how many of egpio[] are said */
++		uint8_t egpio[4];               /* which of these pins are EGPIOs: the audio island's until the cfg's bit 12 claims them for this side */
++		uint16_t playing[2];            /* Android's own playing state of registers 0x04 and 0x05, written as they are */
++		uint8_t tolerate_missing;       /* one amplifier may not answer or refuse a write: given up on, the other plays alone */
++		uint8_t clock_with_samples;     /* the interface's bit clock comes with the DSP's first samples, not with the port's start */
+ 	} speaker;
+ 
+ 	/*
+@@ -390,6 +403,15 @@ struct darwin_board {
+ 		uint32_t memory;                /* where its reserved memory is */
+ 		uint32_t memory_size;           /* how much of it the image may take */
+ 		uint32_t charge_counter_divisor;        /* the battery manager's charge counter, in this many parts of a uAh */
++		/* the device tree the DSP reads before anything else, where the SoC has it (the SM8750: adsp_dtb.mdt, TrustZone's image
++		 * 36, in a reserved memory of its own): 0 in dtb-pas: none */
++		uint32_t dtb_memory, dtb_memory_size, dtb_pas;
++		uint8_t audio_reach;         /* the DSP's audio services are AudioReach's (audio = "apm"), spoken to over GPR on adsp_apps */
++		const char *amdb;            /* ... and the file of the phone's own module registration -- the MODM chunk of its ACDB data --,
++		                              * in fw/ (drivers/soc/adsp.c); NULL: none */
++		uint32_t prm_asks[36];       /* ... and what its own audio asks of the resource manager before any graph: nine words an
++		                              * ask, as its own packets carry them */
++		uint8_t prm_ask_count;
+ 	} adsp;
+ 
+ 	/* the microphones' codec (board: mic { }) */
+diff --git a/tools/boards.py b/tools/boards.py
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -107,7 +107,7 @@ SOC_SCHEMA = {
+     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, True),
+                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
+     'pins': {'tlmm': (int, True)},
+-    'smmu': {'apps': (int, True), **{key: ([int], False) for key in SMMU_STREAMS}},
++    'smmu': {'apps': (int, True), **{key: ([int], False) for key in SMMU_STREAMS}, 'audio_stream_2': ([int], False)},
+     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
+                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
+                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)}},
+@@ -177,13 +177,27 @@ BOARD_SCHEMA = {
+                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False), 'nvm_bytes': (int, False),
+                   'sleep_clock_ppid': (int, False)},
+     'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
+-    'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
+-                'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
++    'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], False),
++                'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False),
++                # what only some phones' amplifiers have (drivers/sound/speaker.c, drivers/sound/sound.c; not given: none of it)
++                'chip': (int, False),                   # the ID the chips answer with, when it is not the AW88261's (0x2113)
++                'enables': ([int], False),              # each one's enable pin (SD_N, active high), in the addresses' order
++                'resets': ([int], False),               # each one's reset pin, in the addresses' order: pulsed before anything else
++                'egpios': ([int], False),               # which of these pins are EGPIOs: the audio island's until cfg bit 12 claims them
++                'playing': ([int], False),              # Android's own playing state of 0x04 and 0x05, written as they are
++                'sound_outputs': ([int], False),        # which of the four sound pins are outputs, as Android's active state has them
++                'tolerate_missing': (bool, False),      # one may not answer or refuse a write: given up on, the other plays alone
++                'clock_with_samples': (bool, False)},   # the interface's clock comes with the DSP's first samples, not the port's start
+     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False),
+                 'swap': (bool, False)},
+     'rtc': {'peripheral': (int, True), 'name': (str, False)},
+     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
+-             'charge_counter_divisor': (int, False)},
++             'charge_counter_divisor': (int, False),
++             # the device tree the DSP reads first, where the SoC has it (the SM8750: adsp_dtb.mdt, TrustZone's image 36)
++             'dtb_memory': (int, False), 'dtb_memory_size': (int, False), 'dtb_pas': (int, False),
++             'audio': (str, False),
++             # what the phone's own audio asks before its first graph on a DSP that speaks AudioReach (drivers/soc/adsp.c)
++             'amdb': (str, False), 'prm_asks': ([int], False)},
+     'modem': {'memory': (int, True), 'memory_size': (int, True), 'buffer': (int, True), 'ipa_firmware': (str, True),
+               'ipa_memory': (int, True), 'ipa_memory_size': (int, True)},
+     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
+@@ -690,7 +704,7 @@ def load_soc(path, problems):
+                          'multiples of 4, below 0x100000')
+     smmu = data.get('smmu')
+     if isinstance(smmu, dict):
+-        for key in SMMU_STREAMS:
++        for key in SMMU_STREAMS + ('audio_stream_2',):
+             if key in smmu and (len(smmu[key]) != 2 or any(not 0 <= v <= 0x7fff for v in smmu[key])):
+                 problems.add(f'{shown(path)} [smmu]', f'{key} is a stream ID and its mask (the device tree\'s iommus), '
+                              'two numbers of 15 bits')
+@@ -856,10 +870,24 @@ def load(problems=None):
+                              'command database has them ("ldoc2": up to 7 lower-case letters, digits and dots)')
+         amps = data.get('speaker')
+         if amps is not None:
+-            wires = [amps['sda'], amps['scl']] + list(amps['interrupts']) + list(amps['sound_pins'])
+-            if len(amps['interrupts']) != 2 or len(amps['sound_pins']) != 4 or any(not 0 <= pin <= 255 for pin in wires) or \
+-                    len(set(wires)) != len(wires):
+-                problems.add(f'{rel} [speaker]', 'sda, scl, the two interrupts and the four sound_pins are eight different pins of the SoC, 0 to 255')
++            more = [pin for key in ('enables', 'resets') for pin in amps.get(key, [])]
++            wires = [amps['sda'], amps['scl']] + list(amps.get('interrupts', [])) + list(amps['sound_pins']) + more
++            if len(amps.get('interrupts', [])) not in (0, 2) or len(amps['sound_pins']) != 4 or \
++                    any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
++                problems.add(f'{rel} [speaker]', 'sda, scl, the two interrupts and the four sound_pins are eight different pins of '
++                             'the SoC, 0 to 255 (the interrupts may be none; enables and resets are pins too, and none of these)')
++            if any(pin not in wires for pin in amps.get('egpios', [])):
++                problems.add(f'{rel} [speaker]', 'egpios: pins this block already names (among its pins: which of them are EGPIOs)')
++            if 'enables' in amps and len(amps['enables']) != 2:
++                problems.add(f'{rel} [speaker]', 'enables: two pins, one per address')
++            if 'resets' in amps and len(amps['resets']) != 2:
++                problems.add(f'{rel} [speaker]', 'resets: two pins, one per address')
++            if 'playing' in amps and (len(amps['playing']) != 2 or 0 in amps['playing']):
++                problems.add(f'{rel} [speaker]', "playing: register 0x04's value and register 0x05's, as Android has them while it plays")
++            if 'sound_outputs' in amps and (len(amps['sound_outputs']) != 4 or any(v not in (0, 1) for v in amps['sound_outputs'])):
++                problems.add(f'{rel} [speaker]', 'sound_outputs: four of 0 or 1, one per sound pin')
++            if amps.get('chip', 0) != 0 and not 0x2000 <= amps['chip'] <= 0x2fff:
++                problems.add(f'{rel} [speaker]', 'chip: the ID word the amplifiers answer with')
+             if not 0 <= amps.get('tdm', 0) <= 4:
+                 problems.add(f'{rel} [speaker]', 'tdm is the TDM interface: 0 the primary, 1 the secondary, 2 the tertiary, 3 the quaternary, '
+                              '4 the quinary')
+@@ -932,6 +960,20 @@ def load(problems=None):
+                 problems.add(f'{rel} [adsp]', 'charge_counter_divisor must not be 0')
+             if not re.fullmatch(r'[A-Za-z0-9._-]+', adsp['firmware']):
+                 problems.add(f'{rel} [adsp]', 'firmware: the name of a directory of the root, without slashes')
++            if adsp.get('dtb_pas', 0) != 0 and (adsp.get('dtb_memory', 0) == 0 or adsp.get('dtb_memory', 0) & 0xfff or
++                                                 adsp.get('dtb_memory_size', 0) == 0 or adsp['dtb_memory_size'] & 0xfff):
++                problems.add(f'{rel} [adsp]', 'dtb-memory and dtb-memory-size: the device tree image\'s reserved memory, on a page, '
++                             'and its size in whole pages, both with dtb-pas')
++            if 'audio' in adsp and adsp['audio'] not in ('apm', 'apr'):
++                problems.add(f'{rel} [adsp]', 'audio: "apm" when the DSP\'s audio services are AudioReach\'s, "apr" when they are the '
++                             'older ones\' (the default)')
++            if 'amdb' in adsp and not re.fullmatch(r'[A-Za-z0-9._-]+', adsp['amdb']):
++                problems.add(f'{rel} [adsp]', 'amdb: the name of a file of fw/, without slashes')
++            if 'prm_asks' in adsp and (len(adsp['prm_asks']) % 9 or not 1 <= len(adsp['prm_asks']) // 9 <= 4 or
++                                       any(not 0 <= v <= 0xffffffff for v in adsp['prm_asks'])):
++                problems.add(f'{rel} [adsp]', 'prm-asks: one to four asks of nine words each, as the phone\'s own audio\'s packets carry them')
++            if ('amdb' in adsp or 'prm_asks' in adsp) and adsp.get('audio') != 'apm':
++                problems.add(f'{rel} [adsp]', 'amdb and prm-asks are for a DSP that speaks AudioReach (audio = "apm")')
+         modem = data.get('modem')
+         if modem is not None:
+             for key in ('memory', 'memory_size', 'buffer', 'ipa_memory', 'ipa_memory_size'):
+@@ -1239,7 +1281,7 @@ def table_text(socs, boards):
+                     '\t\t},']
+         if 'smmu' in soc:
+             streams = ''.join(f', .{key} = {{ {soc["smmu"][key][0]:#x}, {soc["smmu"][key][1]:#x} }}'
+-                              for key in SMMU_STREAMS if key in soc['smmu'])
++                              for key in SMMU_STREAMS + ('audio_stream_2',) if key in soc['smmu'])
+             out.append(f'\t\t.smmu = {{ .apps = {soc["smmu"]["apps"]:#010x}{streams} }},')
+         ipc = soc.get('ipc')
+         if ipc:
+@@ -1355,19 +1397,46 @@ def table_text(socs, boards):
+             ]
+         amps = board.get('speaker')
+         if amps:
++            said = ''
++            if amps.get('interrupts'):
++                said += f'.interrupt = {{ {amps["interrupts"][0]}, {amps["interrupts"][1]} }}, '
++            if amps.get('chip'):
++                said += f'.chip = {amps["chip"]:#x}, '
++            for key, field in (('enables', 'enable'), ('resets', 'reset'), ('sound_outputs', 'sound_output')):
++                if amps.get(key):
++                    said += f'.{field} = {{ {", ".join(str(v) for v in amps[key])} }}, '
++            if amps.get('sound_outputs'):
++                said += '.sound_output_said = 1, '
++            if amps.get('egpios'):
++                said += f'.egpio_count = {len(amps["egpios"])}, .egpio = {{ {", ".join(str(pin) for pin in amps["egpios"])} }}, '
++            if amps.get('playing'):
++                said += f'.playing = {{ {amps["playing"][0]:#x}, {amps["playing"][1]:#x} }}, '
++            for key in ('tolerate_missing', 'clock_with_samples'):
++                if amps.get(key):
++                    said += f'.{key} = 1, '
+             out.append(f'\t\t.speaker = {{ .sda = {amps["sda"]}, .scl = {amps["scl"]}, '
+-                       f'.address = {{ {amps["addresses"][0]:#04x}, {amps["addresses"][1]:#04x} }}, '
+-                       f'.interrupt = {{ {amps["interrupts"][0]}, {amps["interrupts"][1]} }},\n\t\t\t'
+-                       f'.sound_pin = {{ {", ".join(str(pin) for pin in amps["sound_pins"])} }}, '
++                       f'.address = {{ {amps["addresses"][0]:#04x}, {amps["addresses"][1]:#04x} }}, ' + said.rstrip() +
++                       f'\n\t\t\t.sound_pin = {{ {", ".join(str(pin) for pin in amps["sound_pins"])} }}, '
+                        f'.sound_function = {amps["sound_function"]}, .tdm = {amps.get("tdm", 0)} }},')
+         torch = board.get('torch')
+         if torch:
+             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x} }},')
+         adsp = board.get('adsp')
+         if adsp:
++            more = ''
++            if adsp.get('dtb_pas'):
++                more += (f', .dtb_memory = {adsp["dtb_memory"]:#010x}, .dtb_memory_size = {adsp["dtb_memory_size"]:#010x}, '
++                         f'.dtb_pas = {adsp["dtb_pas"]}')
++            if adsp.get('audio') == 'apm':
++                more += ', .audio_reach = 1'
++            if adsp.get('amdb'):
++                more += f', .amdb = {c_string(adsp["amdb"])}'
++            if adsp.get('prm_asks'):
++                more += (f', .prm_asks = {{ {", ".join(str(v) for v in adsp["prm_asks"])} }}, '
++                         f'.prm_ask_count = {len(adsp["prm_asks"]) // 9}')
+             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '
+                        f'.memory_size = {adsp["memory_size"]:#010x}, '
+-                       f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)} }},')
++                       f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)}' + more + ' },')
+         modem = board.get('modem')
+         if modem:
+             out.append('\t\t.modem = { ' + ', '.join(f'.{key} = {modem[key]:#010x}' for key in (
+diff --git a/arch/arm64/boot/dts/_template/board.dts b/arch/arm64/boot/dts/_template/board.dts
+--- a/arch/arm64/boot/dts/_template/board.dts
++++ b/arch/arm64/boot/dts/_template/board.dts
+@@ -148,13 +148,29 @@
+ 		// sda = <12>;                  // the I2C bus's data line: the first pin of the bus's pinctrl node
+ 		// scl = <13>;                  // ... and its clock, the second
+ 		// addresses = <0x35 0x34>;     // the two aw882xx_smartpa@NN nodes' reg; the first is the one with sound-channel 0
+-		// interrupts = <102 45>;       // ... and their irq-gpio, in the same order
++		// interrupts = <102 45>;       // optional: ... and their irq-gpio, in the same order (none: nothing is looked at)
+ 		// sound-pins = <97 100 98 99>; // the pins the sound goes to them on (the MI2S or TDM port's pinctrl nodes):
+ 		//                              // bit clock, frame sync (word select), data in, data out
+ 		// sound-function = <1>;        // which of those pins' functions that is (pinctrl-SOC.c: "mi2s0_sck" is function 1)
+ 		// tdm = <0>;                   // optional: which TDM interface of the audio DSP that port is: 0 the primary (the
+ 		//                              // default), 1 the secondary, 2 the tertiary, 3 the quaternary, 4 the quinary
+ 		//                              // (the sound card's dai-tdm node: qcom,msm-dai-tdm-pri-rx is 0, ...-tert-rx 2)
++		// and what only some phones' amplifiers have (drivers/sound/speaker.c says of each; not given: none of it):
++		// chip = <0x2308>;             // the ID the chips answer with, when it is not the AW88261's (amplifier_name()'s table)
++		// enables = <76 77>;           // each one's enable pin (SD_N, active high), in the addresses' order: driven high
++		//                              // with the sound's pins
++		// resets = <2 164>;            // each one's reset pin, in the addresses' order: pulsed (low a millisecond, high)
++		//                              // before anything else
++		// egpios = <2>;                // which of these pins are EGPIOs: the audio island's until the pin's cfg bit 12
++		//                              // claims it for this side
++		// playing = <0x7240 0xc040>;   // Android's own playing state of registers 0x04 and 0x05, read off the chips while
++		//                              // Android played: written as they are, in place of the driver's own start
++		// sound-outputs = <0 0 0 0>;   // which of the four sound pins are outputs, as Android's active state has them
++		//                              // (not given: the clock and the frame sync are, the data lines are not)
++		// tolerate-missing;            // one amplifier may not answer, or refuse a write: given up on, the other plays
++		//                              // alone (otherwise both are powered down)
++		// clock-with-samples;          // the interface's bit clock comes with the DSP's first samples, not with the
++		//                              // port's start: a missing clock is no fault, and the PLL is not waited for
+ 	// };
+ 
+ 	// The cameras, for the feature "camera-sm7325": the sensors on an SM7325's camera blocks, their
+@@ -236,6 +252,23 @@
+ 		//                              // reserved-memory node the DSP's memory-region points at
+ 		// charge-counter-divisor = <100>; // 100 when the battery manager counts charge in 1/100 uAh (a gauge that is
+ 		//                              // not a BQ: Linux's qti_battery_charger.c); left out: in uAh
++		// This SoC has the DSP read a device tree of its own first: a second signed image, adsp_dtb.mdt and
++		// adsp_dtb.bNN, in a reserved memory of its own, which TrustZone takes (dtb-pas: not in the tree; Linux's
++		// dtb_pas_id of this family, qcom_q6v5_pas.c -- the SM8750's is 36) before the DSP's own image (pas 1) is
++		// given its place, and authenticates before it (remoteproc-adsp@03000000: firmware-name "adsp.mdt",
++		// "adsp_dtb.mdt"; memory-region's second entry).  Left out: the DSP's image is the only one
++		// dtb-memory = <0x9ed80000>;   // q6_adsp_dtb_region@...
++		// dtb-memory-size = <0x80000>;
++		// dtb-pas = <36>;
++		// The DSP's audio services: AudioReach's ("apm": the tree has no qcom,apr, but qcom,gpr on the channel adsp_apps,
++		// with qcom,q6apm under it -- the DSPs of the newer audio; spoken to over GPR), or the older ones' ("apr", the
++		// default: the channel apr_audio_svc).  The sound's path is the graph's on the first (drivers/sound/sound.c)
++		// audio = "apm";
++		// What its own audio asks of a DSP that speaks AudioReach before any graph (drivers/soc/adsp.c; both optional):
++		// amdb = "amdb_reg.bin";       // the phone's own module registration, the MODM chunk of its ACDB data
++		//                              // (/odm/etc/acdbdata/...): a file of fw/, sent as AMDB_CMD_REGISTER_MODULES
++		// prm-asks = <0 0 0 0x14 2 0x08001a6e 4 0 1    // what it asks of the resource manager first (PRM_CMD_REQUEST_HW_RSC):
++		//             0 0 0 0x14 2 0x08001032 4 0 2>;  // nine words an ask, as its own packets carry them
+ 	// };
+ 
+ 	// The modem, for the feature "modem-sm7325": memory the phone's tree reserves, each the memory-region of the node
+diff --git a/arch/arm64/boot/dts/_template/soc.dtsi b/arch/arm64/boot/dts/_template/soc.dtsi
+--- a/arch/arm64/boot/dts/_template/soc.dtsi
++++ b/arch/arm64/boot/dts/_template/soc.dtsi
+@@ -68,6 +68,9 @@
+ 		apps = <0x15000000>;            // apps_smmu (the vendor's apps-smmu@15000000; Linux's iommu@15000000)
+ 		audio-stream = <0x1801 0x0>;    // for "speaker-aw88261": the stream the audio DSP reads our samples on,
+ 		                                // ID and mask: the iommus of qcom,msm-audio-ion
++		audio-stream-2 = <0x1041 0x20>; // optional: a second stream the audio DSP's reads of the sound may come in on (the dais'
++		                                // other iommus): ID and mask.  Mapped by the sound's path on a DSP that speaks
++		                                // AudioReach (the board's adsp { } audio = "apm"), by nobody else
+ 		wifi-stream = <0x1c00 0x1>;     // for "wifi-wcn6750": the Wi-Fi DSP's (the iommus of qcom,wpss or its
+ 		                                // remoteproc node)
+ 		camera-stream = <0x800 0x4e0>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
+diff --git a/Documentation/features.md b/Documentation/features.md
+--- a/Documentation/features.md
++++ b/Documentation/features.md
+@@ -15,10 +15,10 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
+ | `ddr-rpmh` | `rpmh { }` | nothing | `ddr=1 looks; ddr=2 with cpufreq=1 votes` |
+ | `battery-uefi` | nothing | nothing | `battery=1` |
+ | `buttons-pmic` | `spmi { }` | `buttons { }`: `pon`, `volume-up`, and `swap;` where the phone has volume up on the block's RESIN_N and volume down on the GPIO | `buttons=1` |
+-| `adsp` | `rpmh { }`; `ipc { }` | `adsp { }`: `firmware`, `memory`, `memory-size` | `adsp=1` |
++| `adsp` | `rpmh { }`; `ipc { }` | `adsp { }`: `firmware`, `memory`, `memory-size`; and on the SoCs whose DSP reads a device tree of its own first (the SM8750): `dtb-memory`, `dtb-memory-size`, `dtb-pas`; `audio` ("apm": AudioReach's services, over GPR) with `amdb` and `prm-asks` | `adsp=1` |
+ | `touch-goodix` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `analog-enable`, `vendor-pins`, `coordinates` | `touchscreen=1` |
+ | `touch-ft3658u` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `analog-supply` | `touchscreen=1` |
+-| `speaker-aw88261` | `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `audio-stream` | `speaker { }`: `sda`, `scl`, `addresses`, `interrupts`, `sound-pins`, `sound-function` | `speaker_probe=N looks; sound=N with adsp=1` |
++| `speaker-aw88261` | `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `audio-stream`, and on a DSP that speaks AudioReach `audio-stream-2` | `speaker { }`: `sda`, `scl`, `addresses`, `sound-pins`, `sound-function`, and what only some have: `interrupts`, `tdm`, `chip`, `enables`, `resets`, `egpios`, `playing`, `sound-outputs`, `tolerate-missing`, `clock-with-samples` | `speaker_probe=N looks; sound=N with adsp=1` |
+ | `haptic-aw86927` | `pins { }` | `haptic { }`: `sda`, `scl`, `reset`, `interrupt`, `f0-calibration` | `haptic=N` |
+ | `torch-pm8350c` | `spmi { }`: `channels` | `torch { }`: `flash`, `alarm` | `torch=1 looks; torch=3 is the light for Darwin` |
+ | `camera-sm7325` | `spmi { }`: `channels`; `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `camera-stream`; `camera { }` | `camera { }`: `pmic-pins`, `pmic-reset`, `sensors` | `cam=N` |
+diff --git a/Documentation/drivers.md b/Documentation/drivers.md
+--- a/Documentation/drivers.md
++++ b/Documentation/drivers.md
+@@ -120,12 +120,12 @@ side to see it by.
+ 
+ | File | Part | Feature / boot argument | Portability |
+ | --- | --- | --- | --- |
+-| `drivers/soc/adsp.c` | The audio DSP: started, and spoken to. Also carries the battery manager. | `adsp`, `adsp { }` / `adsp=1` | phone: the firmware directory, memory size and the gauge's units are data (`adsp { }`); the DSP's own addresses are the 7-series' |
++| `drivers/soc/adsp.c` | The audio DSP: started, and spoken to -- its device tree's image first where the SoC has one (the SM8750), APR to the older audio services or GPR to AudioReach's (`darwin_adsp_gpr()`, and what the phone's own audio asks before any graph: `apm_before_any_graph()`), the files of fw/ for whoever plays. Also carries the battery manager. | `adsp`, `adsp { }` / `adsp=1` | phone: the firmware directory, memory size and the gauge's units are data (`adsp { }`); whether the DSP reads a device tree first, and whether its services are AudioReach's (`dtb-memory`, `audio = "apm"`, with `amdb` and `prm-asks`); the DSP's own addresses are the 7-series' |
+ | `drivers/sensors/ssc.c`, `drivers/soc/fastrpc.c`, `drivers/soc/fastrpc_local.c` | Qualcomm's sensor hub (SSC) on the audio DSP, its registry served over FastRPC: the accelerometer, gyroscope, magnetometer, light and proximity sensor, steps and the pick-up gesture, for backboardd (`sys/board/motion.h`). | `adsp=1 sensors=1` | phone |
+ | `drivers/sound/audio.c` | `/dev/darwin-audio`: what Darwin plays, to whichever sink is there. | — | any |
+-| `drivers/sound/sound.c`, `drivers/sound/guard.c` | What the DSP is told so the AW88261 speakers play; speaker protection. | `speaker-aw88261` / `sound=N` with `adsp=1` | part; the sound's pins, its TDM interface and the DSP's stream are data (`speaker { }`, `smmu { }`) |
++| `drivers/sound/sound.c`, `drivers/sound/guard.c` | What the DSP is told so the AW88261 speakers play -- through ASM, ADM and AFE over APR, or on a DSP that speaks AudioReach through a graph of this file's own over GPR (`reach_graph_open()`: a shared-memory endpoint, a PCM decoder, a converter, a volume control, a multi-format converter, a data logger and the I2S sink; the periods in the shared memory, behind the SMMU at their own addresses); speaker protection. | `speaker-aw88261` / `sound=N` with `adsp=1` | part; the sound's pins, its TDM interface and the DSP's streams are data (`speaker { }`, `smmu { }`: `audio-stream`, `audio-stream-2`) |
+ | `drivers/sound/mic.c` | The microphones on a WCD938x codec, through the DSP. | `mic-wcd938x` / `mic=N` with `adsp=1` | part; the codec's reset pin is data (`mic { }`), and so are the LPASS blocks and the SoundWire pins (`lpass { }`) |
+-| `drivers/sound/speaker.c` | Two Awinic AW88261 amplifiers on I2C. | `speaker-aw88261` / `speaker_probe=` | part; the bus's pins, each amplifier's address and interrupt and the sound's four pins are data (`speaker { }`) |
++| `drivers/sound/speaker.c` | Two Awinic AW88261 amplifiers on I2C -- or AW88230s (`chip`): their enable and reset pins, the EGPIOs among them, Android's own playing state written as it is. | `speaker-aw88261` / `speaker_probe=` | part; the bus's pins, each amplifier's address and interrupt and the sound's four pins are data (`speaker { }`) |
+ | `drivers/input/haptic.c` | An Awinic AW86927 vibration motor driver. | `haptic-aw86927` / `haptic=` | part; which pins it is on and the motor's calibration are data (`haptic { }`) |
+ | `drivers/video/torch.c` | The flash LED module of a PM8350C. | `torch-pm8350c` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
+ | `drivers/media/camera.c`, `camera_power.c`, `camera_clock.c`, `camera_capture.c`, `camera_sensor.c`, `camera_csiphy.c`, `camera_darwin.c` | cameras on an SM7325 as the board's `camera { }` wires them: sensors (four chips known), CSI, ISP. | `camera-sm7325` / `cam=` | part; each sensor's wiring and supplies, and which is Darwin's back and front camera, are data (`camera { }`), as are where the camera's clocks are in its clock controller and how its PLLs are configured (the SoC file's `camera { }`) |
+diff --git a/Documentation/boot-args.md b/Documentation/boot-args.md
+--- a/Documentation/boot-args.md
++++ b/Documentation/boot-args.md
+@@ -2,7 +2,7 @@
+ 
+ <!-- GENERATED by tools/bootargs.py from kernel/overlay and kernel/patches: do not edit. `make docs` rewrites it. -->
+ 
+-Every boot argument the kernel reads: 383 of them, by the file that reads them. The text is the comment
++Every boot argument the kernel reads: 398 of them, by the file that reads them. The text is the comment
+ beside the code, so the file named in each heading has the full explanation: ours by its path in this repository,
+ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in their release, where a patch of
+ `kernel/patches/` changes it.
+@@ -10,7 +10,7 @@ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in t
+ - Pass them with `--boot-arg NAME=VALUE` to the boot tool, or in the loader's command line.
+ - An argument that is not given leaves its feature off unless the text says otherwise: drivers of a phone's
+   hardware do nothing until asked.
+-- 11 arguments have no comment naming them yet and show "—".
++- 13 arguments have no comment naming them yet and show "—".
+ - To document an argument, write a comment with `name=` in it next to where it is read, then run `make docs`.
+ - Apple's own boot arguments (`debug=`, `serial=`, `-v` ...) work as in any XNU and are not listed.
+ 
+@@ -118,6 +118,7 @@ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in t
+ | `synaptics_geni` | offsets are published); synaptics_geni=1 tries them anyway, and any failure falls back to bitbang. |
+ | `synaptics_spi_hz` | synaptics_spi_hz=N: the GENI SPI clock, 1 to 10 MHz (default 10 MHz). |
+ | `synaptics_trace` | synaptics_trace=1: the first touches' positions and report heads, in the log. |
++| `synaptics_v1` | synaptics_v1=1: the protocol's version 1 as the S3910 frames it over SPI -- after every reset one byte on the bus alone (0x07, Android's detect_device), then a message read as the four bytes of its header in one frame and its payload in another of exactly its length; a frame clocked for more than th… |
+ | `touch_flip` | touch_flip=N: bit 0 mirrors the touches left to right, bit 1 top to bottom. |
+ | `touchscreen` | touchscreen=-1 brings the controller up the same way and logs its reports and positions, but posts nothing: the bring-up look for this chip, whose identify answer is the first thing to prove. |
+ 
+@@ -366,13 +367,14 @@ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in t
+ 
+ | Argument | What the source says |
+ | --- | --- |
+-| `adsp` | Once everything is up with adsp=1, the sound's path takes over (drivers/sound/sound.c, boot-arg sound=N): darwin_adsp_apr() is how it speaks to the audio services (any service, port and token; what nobody waits for goes to its handler of events), and it is stopped before the DSP is. |
++| `adsp` | Once everything is up with adsp=1, the sound's path takes over (drivers/sound/sound.c, boot-arg sound=N): darwin_adsp_apr() is how it speaks to the audio services (any service, port and token; what nobody waits for goes to its handler of events), darwin_adsp_gpr() how on a DSP that speaks AudioReach… |
+ | `adsp_again` | (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loader when the steps are over). |
+-| `adsp_apr_wait` | adsp_apr_wait=N: for how many seconds (default 10) the core service is asked whether the audio services are up |
++| `adsp_apr_wait` | adsp_apr_wait=N: for how many seconds (default 10) the manager is asked whether the framework is up |
+ | `adsp_keep` | What is started is stopped: when the steps are over (unless adsp_keep=1, and then when the run ends), and on a panic's way back to the loader. |
+ | `adsp_listen` | adsp_listen=N: for how many seconds (default 3) the services the DSP tells of are written down |
+-| `adsp_new` | More boot-args: adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loader… |
+-| `adsp_pause` | More boot-args: adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loader… |
++| `adsp_loud` | More boot-args: adsp_loud=1 (with adsp=1, the steps said to the loader's log as well, not to the kernel's own alone), adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how l… |
++| `adsp_new` | kernel's own alone), adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the l… |
++| `adsp_pause` | kernel's own alone), adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the l… |
+ | `adsp_return` | (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loader when the steps are over). |
+ | `adsp_step` | adsp_step=N performs steps 1 to N and stops; as with wifi_step, a step says what it is about to touch before it touches it, and a step that does not find what it needs ends the sequence. adsp=1 is all of them, on a thread beside the system's start. |
+ | `adsp_wait` | each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back to the loader when the steps are over). |
+@@ -408,8 +410,14 @@ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in t
+ | `sound_below` | and holds back as it would there -- with sound_below=720 (the amplifiers at -90 dB) what it does at the loudest can be seen in the log and the recording without a sound. |
+ | `sound_gain` | sound_gain eighths of a dB of gain (default and most 96, 12 dB: Darwin's own processing keeps its top that far under full scale), a high-pass filter, three averages of the power at the speakers and a peak limiter. sound_guard_as=N, for a test: the guard reckons the amplifiers N eighths of a dB under… |
+ | `sound_guard_as` | sound_guard_as=N, for a test: the guard reckons the amplifiers N eighths of a dB under Android's level (louder than they are) and holds back as it would there -- with sound_below=720 (the amplifiers at -90 dB) what it does at the loudest can be seen in the log and the recording without a sound. |
++| `sound_hwcore` | sound_hwcore=0: on a DSP that speaks AudioReach, the two hardware cores of the audio island are not asked for before the graph starts (they are by default) |
++| `sound_off` | sound_off=0: the graph is not stopped at the run's end |
++| `sound_pad` | sound_pad=N: on a DSP that speaks AudioReach, a fixed pad on everything that goes to the speakers, N shifts of 6 dB (default 1; 0: none; at most 3) -- the amplifiers stay at Android's own level there (speaker { } playing), and the DSP is not asked for less: this, with the guard's, is where Darwin's… |
+ | `sound_pause` | sound_pause=MS: the pause after each step is said, for the loader to note it (default 1000; 0: none) |
+ | `sound_secs` | Held for sound_secs (default 3), then everything stopped and put back |
++| `sound_smmu` | sound_smmu=N: on a DSP that speaks AudioReach, whether the periods are mapped for the DSP through the SMMU (1, the default: a context of ours, the periods at their own addresses) or given as they are (0) |
++| `sound_step` | sound_step=N: the bring-up stops after its Nth step, and the run ends there -- for a phone that does not live through all of it, to tell which step it does not live through: 1, 2 after the sink's open and its interface 3 after the stream's open and its configurations 4 both subgraphs prepared, nothi… |
++| `sound_streambits` | sound_streambits=N: on a DSP that speaks AudioReach, whether the address a write carries has the stream's low bits in 32..35 (1, the default: as K90's does, and as the tree's iommus of the dais say) or is the period's own, plain (0) |
+ 
+ ### `drivers/sound/speaker.c`
+ 
+@@ -447,6 +455,7 @@ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in t
+ | --- | --- |
+ | `bt` | bt=-1: read and log only; bt=1: power, UART and HCI identification; bt=2: then the controller Darwin's (bluetoothd's); bt=0/absent: off. |
+ | `bt_fw` | bt_fw=0: at bt=2, the controller handed over as its ROM runs, without the firmware bluetooth { } names |
++| `bt_retry` | bt_retry=N (at most RETRIES_MOST): when the four ways of the first power-up drew nothing from the controller, and when its firmware was not taken, it is started again up to N times, each time asked with HCI_Reset as the first power-up was (a try at the firmware: from HCI_Reset and EDL_PATCH_GETVER). |
+ 
+ ### `drivers/bluetooth/bt_wcn6750.c`
+ 
+@@ -559,6 +568,17 @@ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in t
+ | `net_names` | net_names=1: a line for every name asked of a DNS server and for every TCP connection begun from here -- which is how to see what a system that has just been given a network does with it (up to NAMES_MAX lines). |
+ | `net_trace` | net_trace=N: a line in the log for each of the first N frames, either way. |
+ 
++### `drivers/net/pcie.c`
++
++| Argument | What the source says |
++| --- | --- |
++| `pcie_keep` | off --; pcie_keep=1 leaves it as it is. |
++| `pcie_new` | — |
++| `pcie_pause` | pcie_pause=MS waits after each announcement (default 1000: what the loader needs to note the end of the log; 0: none). |
++| `pcie_step` | pcie_step=N performs steps 1 to N and stops; a step says what it is about to touch before it touches it and what it found after, reads come before writes, and a step that does not find what it needs ends the sequence instead of going on blind. pcie_pause=MS waits after each announcement (default 100… |
++| `wifi_rev` | wifi_rev=10 or 20 has the files chosen so instead (0, or absent: by the aperture). |
++| `wifi_station` | — |
++
+ ### `drivers/net/virtio_net.c`
+ 
+ | Argument | What the source says |
+diff --git a/workbench/sound_driver_test.c b/workbench/sound_driver_test.c
+--- a/workbench/sound_driver_test.c
++++ b/workbench/sound_driver_test.c
+@@ -29,7 +29,8 @@ static unsigned written_cfg[256], written_io[256];
+ 
+ /* ---- the apps SMMU (the made-up SoC's smmu { } apps): a megabyte of registers, 128 pages of 4K each half ---- */
+ 
+-#define SMMU_AT         0x16000000u
++static uint32_t smmu_at(void);    /* (below: the board's smmu { } apps -- the model is wherever the board's file puts the SMMU) */
++#define SMMU_AT         (smmu_at())
+ #define SMMU_BYTES      0x100000u
+ #define CONTEXT_AT(n)   (SMMU_AT + (128u + (n)) * 0x1000u)
+ static uint32_t smmu_regs[SMMU_BYTES / 4];
+@@ -89,7 +90,10 @@ darwin_test_wr(vm_offset_t address, uint32_t value)
+ 	}
+ }
+ 
+-vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
++static vm_offset_t window_at;                /* the shared memory's window as the driver asks for it (the AudioReach way, below): */
++static void *window;                         /* the host's memory is given in its place, not the address itself */
++
++vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys == window_at ? (vm_offset_t)window : phys; }
+ 
+ /* memory the driver asks for: pages of the host's, at the addresses they have here */
+ uint64_t kvtophys(vm_offset_t va) { return va; }
+@@ -117,6 +121,12 @@ struct fake_lock darwin_smmu_lock = { PTHREAD_MUTEX_INITIALIZER };
+ #include "board/board.c"
+ #define get sound_get
+ #include "board/smmu_space.c"
++
++static uint32_t
++smmu_at(void)
++{
++	return (uint32_t)darwin_board()->smmu.apps;
++}
+ #include "board/sound.c"
+ #undef get
+ #undef printf
+@@ -174,6 +184,47 @@ darwin_adsp_apr(uint8_t service, uint16_t port, uint32_t token __unused, uint32_
+ 	}
+ 	return false;
+ }
++/*
++ * the AudioReach way of it (board/adsp.c: darwin_adsp_audio_reach(), darwin_adsp_gpr(); the sound's is in the phone's own
++ * repository): a DSP speaks it when a scenario says so, and then it answers as the APR's script puts it, in GPR's own
++ * answer, and what it was asked is kept -- the command, the port it went to and its words.  The periods' map is answered
++ * with a handle; a period's write to the endpoint is not waited for (sent, unless the link takes none now).
++ */
++static volatile bool dsp_speaks_reach;
++static struct { uint32_t port, token, opcode, length, words[160]; } gpr_heard[32];
++static unsigned gpr_asked;
++uint32_t darwin_adsp_gpr_dest_port = 1;
++#define REACH_HANDLE     0x1234u        /* what the stand-in says of the periods' map */
++bool darwin_adsp_audio_reach(void) { return dsp_speaks_reach; }
++bool
++darwin_adsp_gpr(uint32_t source_port __unused, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
++    uint32_t wait_ms __unused, struct darwin_apr_answer *answer)
++{
++	unsigned n = gpr_asked++ % 32;
++
++	gpr_heard[n].port = darwin_adsp_gpr_dest_port;
++	gpr_heard[n].token = token;
++	gpr_heard[n].opcode = opcode;
++	gpr_heard[n].length = length < sizeof(gpr_heard[n].words) ? length : sizeof(gpr_heard[n].words);
++	memcpy(gpr_heard[n].words, payload, gpr_heard[n].length);
++	if (opcode == 0x0400100au) {                /* a period's write (not waited for) */
++		writes_tried++;
++		writes_sent += !writes_refused;
++		return !writes_refused;
++	}
++	memset(answer, 0, sizeof(*answer));
++	if (opcode == 0x0100100cu && dsp_script[n % 16].how == DSP_RESULT) {
++		answer->opcode = 0x02001001u;           /* the map's own answer, with its handle */
++		answer->length = 4;
++		answer->words[0] = REACH_HANDLE;
++		return true;
++	}
++	answer->opcode = 0x02001005u;               /* the manager's answer to a command: its opcode, and the status */
++	answer->length = 8;
++	answer->words[0] = opcode;
++	answer->words[1] = dsp_script[n % 16].status;
++	return dsp_script[n % 16].how != DSP_SILENT;
++}
+ void darwin_adsp_apr_events(darwin_apr_events_t handler __unused) { }
+ bool darwin_firmware_read(struct darwin_firmware *file, const char *root __unused, const char *name __unused, uint64_t most __unused)
+ {
+@@ -835,6 +886,219 @@ far_under_and_darwin_under_that(void)
+ 	pthread_join(thread, NULL);
+ }
+ 
++/* ---- the AudioReach way: a graph of the driver's own, told over GPR, out of the shared memory ------------------- */
++
++/* the window the periods are put in, at the address the board's SoC file puts the shared memory's second megabyte at: the
++ * host's memory is given for it (ml_io_map(): that address is the sanitizers' own here), and what is in it is not silence
++ * -- the driver is to make it so before anything is written to the DSP */
++static bool
++the_shared_memory(void)
++{
++	window_at = (vm_offset_t)(((uint64_t)darwin_board()->ipc.smem + 0x100000) & ~0xfffull);
++	if (window_at != 0) {
++		window = aligned_alloc(4096, SHARED_BYTES);
++	}
++	if (window != NULL) {
++		memset(window, 0xa5, SHARED_BYTES);
++	}
++	return window != NULL;
++}
++
++static void
++a_dsp_that_speaks_reach(void)
++{
++	board = "phone-video";                /* (its SoC file says where the shared memory is) */
++	boot_args = "";
++	dsp_put = 0;
++	start();
++	an_smmu();
++	dsp_speaks_reach = true;
++	reach = true;
++	pad_shift = 1;
++	gpr_asked = 0;
++	writes_tried = writes_sent = written_done = 0;
++	returned = 0;
++}
++
++static void
++no_more_reach(void)
++{
++	free(window);
++	window = NULL;
++	window_at = 0;
++	reach = false;
++	dsp_speaks_reach = false;
++	board = "phone-keys";
++}
++
++/* whether a command's payload holds the two words, one after the other */
++static bool
++holds(uint32_t length, const uint32_t *words, uint32_t a, uint32_t b)
++{
++	for (unsigned i = 0; i + 1 < length / 4; i++) {
++		if (words[i] == a && words[i + 1] == b) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/*
++ * The whole bring-up as the DSP hears it: the periods mapped, the speaker's subgraph and the stream's opened and
++ * configured (the endpoint's input to the module's own port), both prepared, the clock and the two hardware cores voted
++ * for, both started -- the device's first each time --, and the first period written to the endpoint: in that order,
++ * to those ports.
++ */
++static void
++the_graph_as_the_dsp_hears_it(void)
++{
++	static const struct { uint32_t port, opcode; } wanted[] = {
++		{ 1, 0x0100100cu }, { 1, 0x01001000u }, { 1, 0x01001006u }, { 1, 0x01001000u }, { 0x6001u, 0x01001006u },
++		{ 1, 0x01001006u }, { 1, 0x01001001u }, { 1, 0x01001001u }, { 2, 0x0100100fu }, { 2, 0x0100100fu },
++		{ 2, 0x0100100fu }, { 1, 0x01001002u }, { 1, 0x01001002u },
++	};
++	uint32_t event[6] = { 0 };
++	uint64_t ttbr, *root, *second, *third;
++
++	a_dsp_that_speaks_reach();
++	CHECK(the_shared_memory(), "the shared memory's window");
++	CHECK(shared_get(0), "the periods in the shared memory: %s", log_text);
++	CHECK(buffer_phys == (((uint64_t)darwin_board()->ipc.smem + 0x100000) & ~0xfffull) && buffer == (vm_offset_t)window &&
++	    buffer_address == (buffer_phys | 1ull << 32), "at %#llx; the address the writes carry, %#llx",
++	    (unsigned long long)buffer_phys, (unsigned long long)buffer_address);
++	/* and silence in the window before anything is written (each period its PERIOD_BYTES of its page): what was there is
++	 * not the DSP's to play */
++	for (unsigned period = 0; period < PERIODS; period++) {
++		volatile const uint16_t *out = (volatile const uint16_t *)((uint16_t *)window + 2048 * period);
++		for (unsigned i = 0; i < PERIOD_BYTES / 2; i++) {
++			CHECK(out[i] == 0, "the period %u's %uth half-word: %#x", period, i, out[i]);
++		}
++	}
++	/* through the SMMU, at their own addresses: the periods' gigabyte in the root, and again four on (the write's own view) */
++	ttbr = (uint64_t)*smmu(CONTEXT_AT(2) + SMMU_CB_TTBR0 + 4) << 32 | *smmu(CONTEXT_AT(2) + SMMU_CB_TTBR0);
++	root = (uint64_t *)(uintptr_t)(ttbr & ENTRY_ADDRESS);
++	second = (uint64_t *)(uintptr_t)(root[buffer_phys >> 30 & 0x1ff] & ENTRY_ADDRESS);
++	third = (uint64_t *)(uintptr_t)(second[buffer_phys >> 21 & 0x1ff] & ENTRY_ADDRESS);
++	CHECK(third != NULL && (second[buffer_phys >> 21 & 0x1ff] & 3) == 3, "the periods' two megabytes in the second level");
++	CHECK((root[buffer_phys >> 30 & 0x1ff] & 3) == 3 && (root[(buffer_phys >> 30 & 0x1ff) + 4] & 3) == 3,
++	    "the root's %uth and %uth: %#llx %#llx", (unsigned)(buffer_phys >> 30 & 0x1ff), (unsigned)(buffer_phys >> 30 & 0x1ff) + 4,
++	    (unsigned long long)root[buffer_phys >> 30 & 0x1ff], (unsigned long long)root[(buffer_phys >> 30 & 0x1ff) + 4]);
++	for (unsigned page = 0; page < SHARED_BYTES / 4096; page++) {
++		CHECK(third[(buffer_phys >> 12 & 0x1ff) + page] == ((buffer_phys + 4096 * page) | (SMMU_MEMORY | 3)), "the page %u: %#llx", page,
++		    (unsigned long long)third[(buffer_phys >> 12 & 0x1ff) + page]);
++	}
++	CHECK(afe_reach_on(), "brought up: %s", log_text);
++	CHECK(gpr_asked == sizeof(wanted) / sizeof(wanted[0]) + 1, "%u commands asked for, %u and the first write wanted: %s", gpr_asked,
++	    (unsigned)(sizeof(wanted) / sizeof(wanted[0])), log_text);
++	for (unsigned i = 0; i < sizeof(wanted) / sizeof(wanted[0]) && i < gpr_asked; i++) {
++		CHECK(gpr_heard[i].port == wanted[i].port && gpr_heard[i].opcode == wanted[i].opcode,
++		    "the %uth command: port %#x, opcode %#x (wanted %#x, %#x)", i + 1, gpr_heard[i].port, gpr_heard[i].opcode,
++		    wanted[i].port, wanted[i].opcode);
++	}
++	/* the map: two half-words (3, 1), a word, the periods' address in two words, and their size: twenty bytes; the handle kept.
++	 * The address is the one the writes carry (buffer_address: the stream's bits in 32..35), as K90's and the former dodge
++	 * port's are: mapped at buffer_phys, the DSP read something else and the speakers were silent (2026-11-26). */
++	CHECK(gpr_heard[0].length == 20 && gpr_heard[0].words[0] == 0x00010003u && gpr_heard[0].words[2] == (uint32_t)buffer_address &&
++	    gpr_heard[0].words[3] == (uint32_t)(buffer_address >> 32) && gpr_heard[0].words[4] == BUFFER_BYTES &&
++	    reach_map_handle == REACH_HANDLE, "the map's payload: %#x %#x %#x %#x %#x, the handle %#x", gpr_heard[0].words[0],
++	    gpr_heard[0].words[1], gpr_heard[0].words[2], gpr_heard[0].words[3], gpr_heard[0].words[4], reach_map_handle);
++	/* the map's address is the first write's, word for word: what the DSP is to read is what was written */
++	CHECK(gpr_heard[13].length > 2 && gpr_heard[0].words[2] == gpr_heard[13].words[0] && gpr_heard[0].words[3] == gpr_heard[13].words[1],
++	    "the map at %#x %#x, the first write at %#x %#x", gpr_heard[0].words[2], gpr_heard[0].words[3], gpr_heard[13].words[0],
++	    gpr_heard[13].words[1]);
++	/* the speaker's graph: the I2S sink alone; the stream's: the endpoint first and the logger last, six modules */
++	CHECK(holds(gpr_heard[1].length, gpr_heard[1].words, 0x0700100au, 0x6051u), "the speaker's graph has the sink: %s", log_text);
++	CHECK(holds(gpr_heard[3].length, gpr_heard[3].words, 0x07001000u, 0x6001u) && holds(gpr_heard[3].length, gpr_heard[3].words, 0x0700101au, 0x6006u) &&
++	    !holds(gpr_heard[3].length, gpr_heard[3].words, 0x0700100au, 0x6051u), "the stream's graph: the endpoint, the logger, and not the sink");
++	/* the first write: to the endpoint's own port, the token the period, the period's address, the map's handle, its size */
++	CHECK(gpr_heard[13].port == 0x6001u && gpr_heard[13].opcode == 0x0400100au && gpr_heard[13].token == 0x80000000u &&
++	    gpr_heard[13].length == 44 && gpr_heard[13].words[0] == (uint32_t)buffer_address &&
++	    gpr_heard[13].words[1] == (uint32_t)(buffer_address >> 32) && gpr_heard[13].words[2] == REACH_HANDLE &&
++	    gpr_heard[13].words[3] == PERIOD_BYTES && gpr_heard[13].words[10] == 0 && writes_tried == 1 && writes_sent == 1,
++	    "the first write: port %#x, opcode %#x, token %#x, %u bytes, %#x %#x %#x %#x", gpr_heard[13].port, gpr_heard[13].opcode,
++	    gpr_heard[13].token, gpr_heard[13].length, gpr_heard[13].words[0], gpr_heard[13].words[1], gpr_heard[13].words[2],
++	    gpr_heard[13].words[3]);
++	/* the feeder's third period: at its own address, its token */
++	gpr_asked = 0;
++	CHECK(reach_period_write(3) && gpr_heard[0].token == 0x80000003u &&
++	    gpr_heard[0].words[0] == (uint32_t)(buffer_address + 3 * 4096) && gpr_heard[0].words[1] == (uint32_t)((buffer_address + 3 * 4096) >> 32),
++	    "the third period's write: token %#x, address %#x", gpr_heard[0].token, gpr_heard[0].words[0]);
++	/* its DONE, from the endpoint module's port (a service the APR's never had): the period given back, the feeder's count kept */
++	CHECK(events(0, 0x6001, 0x05001004u, 0x80000003u, event, sizeof(event)) && returned == 8 && written_done == 1 &&
++	    write_errors == 0, "given back: %#x, %u done", returned, written_done);
++	event[4] = 1;                              /* not rendered: an error of the write */
++	CHECK(events(0, 0x6001, 0x05001004u, 0x80000005u, event, sizeof(event)) && returned == 0x28 && write_errors == 1,
++	    "the sixth too, with an error: %#x, %u errors", returned, write_errors);
++	CHECK(!events(0, 0x6001, 0x05001004u, 5, event, sizeof(event)), "a token that is no write's is not taken");
++	/* at the run's end: both subgraphs stopped, the stream's first, each as a list holding its own */
++	reach_graph_up = true;
++	gpr_asked = 0;
++	reach_graph_off();
++	/* (a graph command's payload: the wrapper's sixteen bytes, then the list: the instance, the list's parameter id, and
++	 * {count, subgraph}) */
++	CHECK(gpr_asked == 2 && gpr_heard[0].opcode == 0x01001003u && gpr_heard[0].port == 1 && gpr_heard[0].words[4] == 1 &&
++	    gpr_heard[0].words[5] == 0x08001005u && gpr_heard[0].words[8] == 1 && gpr_heard[0].words[9] == 0x4001u &&
++	    gpr_heard[1].opcode == 0x01001003u && gpr_heard[1].words[9] == 0x4005u && !reach_graph_up,
++	    "stopped: the stream's subgraph, then the speaker's: %s", log_text);
++	reach_graph_off();                        /* (again: nothing is asked) */
++	CHECK(gpr_asked == 2, "asked nothing more");
++	shared_put(0);
++	CHECK(*smmu(CONTEXT_AT(2) + SMMU_CB_SCTLR) == 0 && !space.on, "the context off");
++	no_more_reach();
++}
++
++/* the stream's subgraph refused: nothing is prepared or started, and the sound does not go on from there */
++static void
++the_graph_refused(void)
++{
++	a_dsp_that_speaks_reach();
++	CHECK(the_shared_memory(), "the shared memory's window");
++	CHECK(shared_get(0), "the periods in the shared memory: %s", log_text);
++	dsp_will(DSP_RESULT, 0);               /* the map */
++	dsp_will(DSP_RESULT, 0);               /* the speaker's subgraph */
++	dsp_will(DSP_RESULT, 0);               /* its interface */
++	dsp_will(DSP_RESULT, 1);               /* the stream's subgraph: refused */
++	CHECK(!afe_reach_on() && logged("the stream's subgraph (K90's ports, first and only): REFUSED: failed"),
++	    "refused, and said: %s", log_text);
++	CHECK(gpr_asked == 4 && reach_map_handle == REACH_HANDLE, "%u commands asked for", gpr_asked);
++	shared_put(0);
++	no_more_reach();
++}
++
++/* what goes to the speakers is under the pad (sound_pad=N: N shifts, 6 dB each) -- the test tone's too --, and the
++ * samples stay signed; with no pad (0) the window has the samples as they are */
++static void
++the_pad_on_the_way_to_the_speakers(void)
++{
++	volatile const uint16_t *out;
++
++	a_dsp_that_speaks_reach();
++	CHECK(the_shared_memory(), "the shared memory's window");
++	CHECK(shared_get(0), "the periods in the shared memory: %s", log_text);
++	period_fill(1, false);
++	out = (volatile const uint16_t *)(buffer + 4096);
++	CHECK(out[0] == (uint16_t)(shadow[PERIOD_FRAMES * 2] >> 1), "the first half-word: %#x, the shadow's %#x", out[0],
++	    shadow[PERIOD_FRAMES * 2]);
++	for (unsigned i = 0; i < PERIOD_BYTES / 2; i++) {
++		CHECK(out[i] == (uint16_t)(shadow[PERIOD_FRAMES * 2 + i] >> 1), "the %uth half-word: %#x, the shadow's %#x", i, out[i],
++		    shadow[PERIOD_FRAMES * 2 + i]);
++	}
++	for (unsigned i = 0, negative = 0; i < PERIOD_BYTES / 2 && negative < 4; i++) {
++		int16_t sample = shadow[PERIOD_FRAMES * 2 + i];
++
++		if (sample < 0) {
++			negative++;
++			CHECK((int16_t)out[i] == sample >> 1 && (int16_t)out[i] < 0, "the %uth, %d, halved signed: %d", i, sample, (int16_t)out[i]);
++		}
++	}
++	pad_shift = 0;
++	period_fill(1, false);
++	CHECK(out[0] == (uint16_t)shadow[PERIOD_FRAMES * 2] && out[PERIOD_BYTES / 2 - 1] == (uint16_t)shadow[PERIOD_FRAMES * 4 - 1],
++	    "with no pad: as they are");
++	shared_put(0);
++	no_more_reach();
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -853,6 +1117,8 @@ main(int argc, char **argv)
+ 		{ "smmu_taken_meanwhile", smmu_taken_meanwhile, 1 }, { "a_write_not_sent_is_tried_again", a_write_not_sent_is_tried_again, 1 },
+ 		{ "a_write_as_the_watcher_looks", a_write_as_the_watcher_looks, 1 },
+ 		{ "far_under_and_darwin_under_that", far_under_and_darwin_under_that, 1 },
++		{ "the_graph_as_the_dsp_hears_it", the_graph_as_the_dsp_hears_it, 1 },
++		{ "the_graph_refused", the_graph_refused, 1 }, { "the_pad_on_the_way_to_the_speakers", the_pad_on_the_way_to_the_speakers, 1 },
+ 	};
+ 	char name[64];
+ 	const char *colon;
+diff --git a/darwin/tools/mkimage26.py b/darwin/tools/mkimage26.py
+--- a/darwin/tools/mkimage26.py
++++ b/darwin/tools/mkimage26.py
+@@ -714,6 +714,30 @@ def modem_firmware():
+     print(f'mkimage26: the modem\'s firmware as /fw ({size / 1e6:.0f} MB)')
+ 
+ 
++def audio_firmware():
++    """
++    AUDIO_FW=DIR: the audio DSP's image as /fw of the image, where the audio DSP's start (boot-arg adsp=1, drivers/soc/adsp.c) reads
++    it once the root file system is mounted -- which that start waits for: DIR's adsp.mdt and adsp.bNN, adsp_dtb.mdt and
++    adsp_dtb.bNN where the SoC has the DSP read a device tree of its own first (45 MB on an SM8750: too much for the small image,
++    which travels with the kernel in one payload the loader takes 63 MB of), and the directory's small files: the amplifiers'
++    configuration (aw882xx_acf.bin) and the DSP's module registration (amdb_reg.bin). The phone's own files (fw-audio/, never
++    published).
++    """
++    src = os.environ.get('AUDIO_FW')
++    if not src:
++        return
++    names = sorted(n for n in os.listdir(src) if n.startswith(('adsp.', 'adsp_dtb.')) or n.endswith('.bin'))
++    if 'adsp.mdt' not in names:
++        raise SystemExit(f'mkimage26: AUDIO_FW={src} has no adsp.mdt (the phone\'s own audio DSP image)')
++    dst = os.path.join(WORK, 'fw')
++    os.makedirs(dst, exist_ok=True)
++    size = 0
++    for name in names:
++        shutil.copy2(os.path.join(src, name), os.path.join(dst, name))
++        size += os.path.getsize(os.path.join(src, name))
++    print(f'mkimage26: the audio DSP\'s image as /fw ({size / 1e6:.0f} MB, {len(names)} files)')
++
++
+ def angels_placed():
+     """
+     The names of the jobs that are launch angels (System/Library/LaunchAngels of the IPSW), which go back to that
+@@ -917,6 +941,7 @@ def main():
+         package_prefix()
+         user_apps()
+         modem_firmware()
++        audio_firmware()
+     for name in sorted(os.listdir(CACHE)) if os.path.isdir(CACHE) else []:
+         if name.endswith(('.symbols', '.atlas')):
+             continue
+diff --git a/drivers/soc/glink.h b/drivers/soc/glink.h
+--- a/drivers/soc/glink.h
++++ b/drivers/soc/glink.h
+@@ -56,7 +56,12 @@ struct glink_channel {
+ 	struct {
+ 		uint32_t id, size;
+ 		bool there, in_use;
+-	} their_intents[64];                    /* what we may send into */
++	} their_intents[264];                   /* what we may send into.  The audio DSP of the newer audio (an SM8750's) offers them
++	                                         * all at the open of a channel: 128 of 128 bytes, 64 of 512, 32 of 1024, 8 of 4096 -- 232 in
++	                                         * all.  A table of only the first sixty-four filled with the 128s and never saw the big ones,
++	                                         * so a graph's packets (and the module registration's: 196 bytes) were never sent (the
++	                                         * OnePlus 13, 2026-12-30: ENOBUFS on every one of them)
++	                                         */
+ 	struct {
+ 		uint32_t size, fill;
+ 		uint8_t *data;

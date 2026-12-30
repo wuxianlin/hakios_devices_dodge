@@ -172,6 +172,9 @@
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
 		ipa-stream = <0x4a0 0x0>;       // for mobile data: the IPA's (the iommus of ipa_smmu_ap), and its
 		ipa-uc-stream = <0x4a2 0x0>;    // microcontroller's (of ipa_smmu_uc)
+		audio-stream-2 = <0x1041 0x20>; // for "speaker-aw88261" on a DSP that speaks AudioReach: the dais' second stream (q6apm-dais:
+		                                // iommus <&apps_smmu 0x1041 0x20>), through the same context, whichever of the two its reads
+		                                // of the sound come in on
 		wifi-stream = <0x1401 0x0>;    // for "wifi-wcn7850": the WCN7850's, the endpoint on bus 1 of the first PCIe controller
 		                                // (pcie@1c00000's iommu-map: rid 0x100 to 0x1401), ID and mask
 	};

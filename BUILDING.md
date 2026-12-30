@@ -134,15 +134,19 @@ docker/build.sh image            # every step; `docker/build.sh image small syst
 ```
 
 The small image carries the phone's firmware as `/fw` (`docker/build.sh image fw small` once the firmware is there: `fw-bt/`
-by default, `FW=` names the directories), which the Bluetooth driver reads its controller's patch and configuration from.
+and `fw-wifi/peach_v2/` by default, `FW=` names the directories; what an earlier run left there is gone first) -- the Bluetooth
+driver reads its controller's patch and configuration from it, and the radio's bring-up its firmware, board data, regulatory
+database and microcodes --, and, where this clone has `fw-wifi/network` (never committed: `.gitignore`), the network's name and
+passphrase as `/fw/network`, which the radio joins as the kernel starts.  It also carries configd's preference by which iOS gives the
+Wi-Fi's `en0` a network service, which the small image's template of `/private/var` puts in before configd starts (without it the
+network is joined and no address ever comes).
 
-The small image carries the phone's firmware as `/fw` (`docker/build.sh image fw small` once the firmware is there: `fw-bt/`
-and `fw-wifi/peach_v2/` by default, `FW=` names the directories) -- the Bluetooth driver reads its controller's patch and
-configuration from it, and the radio's bring-up its firmware, board data, regulatory database and microcodes --, and, where this
-clone has `fw-wifi/network` (never committed: `.gitignore`), the network's name and passphrase as `/fw/network`, which the radio
-joins as the kernel starts.  It also carries configd's preference by which iOS gives the Wi-Fi's `en0` a network service, which
-the small image's template of `/private/var` puts in before configd starts (without it the network is joined and no address
-ever comes).
+The audio DSP's image is too much for the small image (41 MB: the loader takes 63 MB of a run's payload, kernel and small image
+together, `max-download-size`), so it is the SYSTEM image's `/fw` (`docker/build.sh image system`: `mkimage26.py`'s `AUDIO_FW=`,
+which `tools/ios-build.sh` sets to `fw-audio/` -- `adsp.mdt` and its parts, `adsp_dtb.mdt` and its, `amdb_reg.bin`, the DSP's module
+registration, and `aw882xx_acf.bin`, the amplifiers' configuration), where `drivers/soc/adsp.c` and the sound read them once the root
+is mounted, which `adsp=1` waits for.  The small image's firmware is read from the image as it lies in memory, uncompressed, which is
+why it is not squeezed in instead.
 
 Under `IOS` (`build/ios27`; some 35 GB of an unpacked IPSW and what is made of it): `dyld-strip/`, the dyld shared cache
 through `pacstrip` -- arm64e code made runnable on cores without pointer authentication --, with corecrypto's FIPS value put
@@ -208,6 +212,11 @@ by bluetoothd` (the driver's lines are in the log's "kept lines" part: `keep_wor
 all); and Wi-Fi, `pcie: 7: THE LINK IS UP (the link training's state 17)`, `pcie: 11: mhi: the boot is over: the firmware runs
 (EE 2, state 0x2)`, `pcie: 14: wlfw: THE FIRMWARE IS READY`, `ath12k: Wi-Fi 7 Hardware name: Peach v2 PCIe 17cb:110e`, `lx: the radio
 is the link behind en0`, `lx: THE NETWORK IS JOINED: frames can pass`, `wifi: THE NETWORK OF THE FILE IS JOINED`, `net_test: en0:
-inet 192.168.1.107 netmask 255.255.255.0` (`keep_words=pcie,lx:,wifi,ath12k,sta:,net:`).  `launchd_unsecure_cache=1` (in `boot { }` of `board.dts`) is
+inet 192.168.1.107 netmask 255.255.255.0` (`keep_words=pcie,lx:,wifi,ath12k,sta:,net:`); and audio, `adsp: TRUSTZONE HAS
+AUTHENTICATED THE IMAGE AND LET THE AUDIO DSP OUT OF RESET`, `adsp: THE AUDIO DSP SAYS IT IS UP`, `adsp: 11: THE AUDIO SERVICES ARE UP`,
+`adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (AudioReach, over GPR)`, `sound: THE AUDIOREACH PLAYBACK RUNS`, `sound: Darwin
+plays: the amplifiers are started`, `speaker: THE AMPLIFIER 0x35, slot 1 RUNS`, `sound: the feeder stops` (`keep_words=adsp,sound,speaker`; with
+`adsp=1` the DSP's steps go to the kernel's own log alone and the loader's has the few lines that say how it went -- `adsp_loud=1` has the
+steps in the loader's too, as the runs that brought it up had).  `launchd_unsecure_cache=1` (in `boot { }` of `board.dts`) is
 what lets launchd take the jobs of the system image without Apple's signature and AMFI: without it its boot task
 `launchd_cache_loader` aborts ("Unable to find AMFI") and launchd panics.

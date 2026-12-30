@@ -12,7 +12,7 @@
 #   IOS=DIR        where it is unpacked and what is made of it (default: build/iosNN, NN the IPSW's major version -- build/ios27
 #                  for 27.2 --: the tree's mkjobs.py reads the Darwin version from the name of that directory)
 #   FW="fw-bt ..."     the fw-*/ directories whose files go into the small image's /fw (default fw-bt fw-wifi/peach_v2:
-#                  Bluetooth's and the WCN7850's)
+#                  Bluetooth's and the WCN7850's); the audio DSP's image is the system image's /fw (the system step)
 #   IMAGE=ram|flash   the system image: ram (the default) is the chosen files of the IPSW, what ./bench sends into the phone's
 #                  memory once and the kernel mounts as its root file system (/dev/md0: mkimage26.py --prune, 4.2 GB);
 #                  flash is the system volume as it is, for a phone that keeps it on its own storage (mkimage26.py
@@ -110,10 +110,14 @@ PY
 		# directories whose drivers are on (FW, space separated), laid flat -- darwin/userland/root26-darwin.sh copies
 		# firmware/BOARD/fw/ of the tree into the image.  fw-bt: the Bluetooth controller's (bluetooth { } of board.dts
 		# names the files); fw-wifi/peach_v2: the WCN7850's, the second revision's (wifi { }: its image booted over MHI, its
-		# board data, its regulatory database, its microcodes); the others when their drivers come
+		# board data, its regulatory database, its microcodes); the others when their drivers come.  The audio DSP's image
+		# (fw-audio, 45 MB) is not here: the loader takes 63 MB of a run's payload, kernel and small image together, so it is
+		# the system image's /fw (the system step: AUDIO_FW), where drivers/soc/adsp.c reads it once the root is mounted
 		for dir in ${FW:-fw-bt fw-wifi/peach_v2}; do
 			[ -d "$REPO/$dir" ] || { echo "ios-build.sh: no $REPO/$dir" >&2; exit 1; }
 		done
+		# (what an earlier run left there is gone first: the list is the directory's whole content)
+		rm -rf "$TREE/firmware/$BOARD/fw"
 		mkdir -p "$TREE/firmware/$BOARD/fw"
 		for dir in ${FW:-fw-bt fw-wifi/peach_v2}; do
 			cp "$REPO/$dir"/* "$TREE/firmware/$BOARD/fw/"
@@ -135,12 +139,13 @@ PY
 		ram)
 			# (the chosen files of the IPSW, for a phone that loads the image into its memory: ./bench ramdisk -- one
 			# fastboot download, so under 4 GiB - 1: RAM_APPS=0 leaves out the user apps that merely take space, as well)
-			(cd "$TREE" && IOS="$IOS" RAM_APPS=0 LAUNCHDAEMONS="$IOS/jobs26" WORK="$IOS/image-tree-prune" \
+			# (AUDIO_FW: the audio DSP's image as /fw of the image -- mkimage26.py, where the modem's is put the same way)
+			(cd "$TREE" && IOS="$IOS" RAM_APPS=0 LAUNCHDAEMONS="$IOS/jobs26" WORK="$IOS/image-tree-prune" AUDIO_FW="$REPO/fw-audio" \
 				python3 darwin/tools/mkimage26.py --prune "$IOS/system.apfs") ;;
 		flash)
 			# (the system volume as it is -- every language, font, sound and application -- for the phone's own storage:
 			# about twice the pruned one's; darwin-write.py puts it there)
-			(cd "$TREE" && IOS="$IOS" LAUNCHDAEMONS="$IOS/jobs26" WORK="$IOS/image-tree" \
+			(cd "$TREE" && IOS="$IOS" LAUNCHDAEMONS="$IOS/jobs26" WORK="$IOS/image-tree" AUDIO_FW="$REPO/fw-audio" \
 				python3 darwin/tools/mkimage26.py --whole --flash "$IOS/system.apfs") ;;
 		*) echo "ios-build.sh: IMAGE is ram or flash" >&2; exit 2 ;;
 		esac
