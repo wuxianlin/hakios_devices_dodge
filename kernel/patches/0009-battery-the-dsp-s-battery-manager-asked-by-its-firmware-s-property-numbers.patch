@@ -1,0 +1,156 @@
+diff --git a/drivers/soc/adsp.c b/drivers/soc/adsp.c
+--- a/drivers/soc/adsp.c
++++ b/drivers/soc/adsp.c
+@@ -1176,11 +1176,21 @@ apm_before_any_graph(void)
+ #define BATT_CAPACITY           4
+ #define BATT_VOLT_NOW           7
+ #define BATT_CURR_NOW           9
+-#define BATT_TEMP               13              /* hundredths of a degree: 3900 when Android says 39.0 */
+-#define BATT_CHG_COUNTER        15              /* the charge in the battery now, uAh */
+-#define BATT_CYCLE_COUNT        16
+-#define BATT_CHG_FULL_DESIGN    17              /* 5000000 uAh */
+-#define BATT_CHG_FULL           18              /* the full charge as the fuel gauge has learnt it, uAh */
++#define BATT_TEMP_DEFAULT       13              /* hundredths of a degree: 3900 when Android says 39.0 */
++#define BATT_CHG_COUNTER_DEFAULT 15             /* the charge in the battery now, uAh */
++#define BATT_CYCLE_COUNT_DEFAULT 16
++#define BATT_CHG_FULL_DESIGN_DEFAULT 17         /* 5000000 uAh */
++#define BATT_CHG_FULL_DEFAULT   18              /* the full charge as the fuel gauge has learnt it, uAh */
++
++/*
++ * Those five, as the board's adsp { } says of the DSP's firmware: the numbers are the firmware's, not the SoC's -- on an SM8750's
++ * (the OnePlus 13, 2026-12-30) one more property comes before the temperature, so the temperature read 2 (the technology: lithium
++ * ion), the full charge 0 uAh and the cycle count 4000000.  Linux's qcom_battmgr.c has the sm8350's; the vendor's
++ * oplus_hal_adsp.h the ones the board's file names.
++ */
++static uint8_t battery_temp = BATT_TEMP_DEFAULT, battery_charge = BATT_CHG_COUNTER_DEFAULT,
++    battery_cycles = BATT_CYCLE_COUNT_DEFAULT, battery_design = BATT_CHG_FULL_DESIGN_DEFAULT,
++    battery_full = BATT_CHG_FULL_DEFAULT;
+ #define USB_VOLT_NOW            1               /* uV */
+ #define USB_CURR_NOW            3               /* uA, what the port gives */
+ #define USB_TYPE                6               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 here, a computer's port */
+@@ -1319,12 +1329,12 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
+ 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_PRESENT, &present) &&
+ 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_VOLT_NOW, &volt) &&
+ 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_CURR_NOW, &curr) &&
+-		    battmgr_get(BATTMGR_BATTERY_GET, BATT_TEMP, &temp) &&
++		    battmgr_get(BATTMGR_BATTERY_GET, battery_temp, &temp) &&
+ 		    battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &usb);
+ 
+ 		if (good) {
+ 			/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
+-			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER, &charge);
++			(void)battmgr_get(BATTMGR_BATTERY_GET, battery_charge, &charge);
+ 			charge = battmgr_charge_uah(charge);
+ 			if (usb) {
+ 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
+@@ -1332,9 +1342,9 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
+ 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
+ 			}
+ 			if (round % 30 == 0 || full == 0) {
+-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL, &full);
+-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN, &design);
+-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT, &cycles);
++				(void)battmgr_get(BATTMGR_BATTERY_GET, battery_full, &full);
++				(void)battmgr_get(BATTMGR_BATTERY_GET, battery_design, &design);
++				(void)battmgr_get(BATTMGR_BATTERY_GET, battery_cycles, &cycles);
+ 			}
+ 			b.percent_hundredths = (int32_t)capacity;
+ 			b.voltage_uv = (int32_t)volt;
+@@ -1689,6 +1699,14 @@ darwin_adsp_init(void)
+ 	amdb_file = board->adsp.amdb;
+ 	prm_ask_count = board->adsp.prm_ask_count;
+ 	memcpy(prm_asks, board->adsp.prm_asks, sizeof(prm_asks));
++	if (board->adsp.battery_temp != 0) {
++		/* (the battery manager's properties, as the DSP's firmware numbers them: all five together) */
++		battery_temp = board->adsp.battery_temp;
++		battery_charge = board->adsp.battery_charge;
++		battery_cycles = board->adsp.battery_cycles;
++		battery_design = board->adsp.battery_design;
++		battery_full = board->adsp.battery_full;
++	}
+ 	if (board->adsp.audio_reach) {
+ 		/* (the manager's channel, and what it may send into: as the port on the common kernel's tree had it on the SM8750, twenty of
+ 		 * 512 bytes; the DSP opens adsp_apps -- the qcom,gpr node of its own device tree -- and never apr_audio_svc) */
+diff --git a/drivers/board/board.h b/drivers/board/board.h
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -412,6 +412,10 @@ struct darwin_board {
+ 		uint32_t prm_asks[36];       /* ... and what its own audio asks of the resource manager before any graph: nine words an
+ 		                              * ask, as its own packets carry them */
+ 		uint8_t prm_ask_count;
++		/* the battery manager behind the DSP (adsp=1) asks its properties by number, and the numbers are the DSP firmware's: the
++		 * five this driver reads beyond the first six, as the board's adsp { } battery-* say (0: the older SoCs', Linux's
++		 * qcom_battmgr.c's) */
++		uint8_t battery_temp, battery_charge, battery_cycles, battery_design, battery_full;
+ 	} adsp;
+ 
+ 	/* the microphones' codec (board: mic { }) */
+diff --git a/tools/boards.py b/tools/boards.py
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -197,7 +197,10 @@ BOARD_SCHEMA = {
+              'dtb_memory': (int, False), 'dtb_memory_size': (int, False), 'dtb_pas': (int, False),
+              'audio': (str, False),
+              # what the phone's own audio asks before its first graph on a DSP that speaks AudioReach (drivers/soc/adsp.c)
+-             'amdb': (str, False), 'prm_asks': ([int], False)},
++             'amdb': (str, False), 'prm_asks': ([int], False),
++             # the battery manager's property numbers where the DSP's firmware numbers them otherwise (adsp { } battery-*: five, together)
++             'battery_temp': (int, False), 'battery_charge': (int, False), 'battery_cycles': (int, False),
++             'battery_design': (int, False), 'battery_full': (int, False)},
+     'modem': {'memory': (int, True), 'memory_size': (int, True), 'buffer': (int, True), 'ipa_firmware': (str, True),
+               'ipa_memory': (int, True), 'ipa_memory_size': (int, True)},
+     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
+@@ -974,6 +977,11 @@ def load(problems=None):
+                 problems.add(f'{rel} [adsp]', 'prm-asks: one to four asks of nine words each, as the phone\'s own audio\'s packets carry them')
+             if ('amdb' in adsp or 'prm_asks' in adsp) and adsp.get('audio') != 'apm':
+                 problems.add(f'{rel} [adsp]', 'amdb and prm-asks are for a DSP that speaks AudioReach (audio = "apm")')
++            battery = [adsp.get(key) for key in ('battery_temp', 'battery_charge', 'battery_cycles', 'battery_design', 'battery_full')]
++            if any(v is not None for v in battery) and (any(v is None or not 1 <= v <= 255 for v in battery) or
++                                                         len(set(battery)) != 5):
++                problems.add(f'{rel} [adsp]', "battery-temp, battery-charge, battery-cycles, battery-design and battery-full are the "
++                             'battery manager\'s five property numbers, 1 to 255, all five and all different')
+         modem = data.get('modem')
+         if modem is not None:
+             for key in ('memory', 'memory_size', 'buffer', 'ipa_memory', 'ipa_memory_size'):
+@@ -1434,6 +1442,10 @@ def table_text(socs, boards):
+             if adsp.get('prm_asks'):
+                 more += (f', .prm_asks = {{ {", ".join(str(v) for v in adsp["prm_asks"])} }}, '
+                          f'.prm_ask_count = {len(adsp["prm_asks"]) // 9}')
++            if adsp.get('battery_temp'):
++                more += (f', .battery_temp = {adsp["battery_temp"]}, .battery_charge = {adsp["battery_charge"]}, '
++                         f'.battery_cycles = {adsp["battery_cycles"]}, .battery_design = {adsp["battery_design"]}, '
++                         f'.battery_full = {adsp["battery_full"]}')
+             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '
+                        f'.memory_size = {adsp["memory_size"]:#010x}, '
+                        f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)}' + more + ' },')
+diff --git a/arch/arm64/boot/dts/_template/board.dts b/arch/arm64/boot/dts/_template/board.dts
+--- a/arch/arm64/boot/dts/_template/board.dts
++++ b/arch/arm64/boot/dts/_template/board.dts
+@@ -269,6 +269,15 @@
+ 		//                              // (/odm/etc/acdbdata/...): a file of fw/, sent as AMDB_CMD_REGISTER_MODULES
+ 		// prm-asks = <0 0 0 0x14 2 0x08001a6e 4 0 1    // what it asks of the resource manager first (PRM_CMD_REQUEST_HW_RSC):
+ 		//             0 0 0 0x14 2 0x08001032 4 0 2>;  // nine words an ask, as its own packets carry them
++		// The battery manager behind the DSP has its properties by number, and the numbers are this DSP firmware's: with
++		// the older SoCs' (Linux's qcom_battmgr.c's, the default) one more comes before the temperature on an SM8750's,
++		// and the temperature read 2.  The five the driver reads beyond the first six, as the phone's own driver has
++		// them (the vendor's oplus_hal_adsp.h); all five together or none
++		// battery-temp = <12>;
++		// battery-charge = <14>;
++		// battery-cycles = <15>;
++		// battery-design = <16>;
++		// battery-full = <17>;
+ 	// };
+ 
+ 	// The modem, for the feature "modem-sm7325": memory the phone's tree reserves, each the memory-region of the node
+diff --git a/Documentation/features.md b/Documentation/features.md
+--- a/Documentation/features.md
++++ b/Documentation/features.md
+@@ -15,7 +15,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
+ | `ddr-rpmh` | `rpmh { }` | nothing | `ddr=1 looks; ddr=2 with cpufreq=1 votes` |
+ | `battery-uefi` | nothing | nothing | `battery=1` |
+ | `buttons-pmic` | `spmi { }` | `buttons { }`: `pon`, `volume-up`, and `swap;` where the phone has volume up on the block's RESIN_N and volume down on the GPIO | `buttons=1` |
+-| `adsp` | `rpmh { }`; `ipc { }` | `adsp { }`: `firmware`, `memory`, `memory-size`; and on the SoCs whose DSP reads a device tree of its own first (the SM8750): `dtb-memory`, `dtb-memory-size`, `dtb-pas`; `audio` ("apm": AudioReach's services, over GPR) with `amdb` and `prm-asks` | `adsp=1` |
++| `adsp` | `rpmh { }`; `ipc { }` | `adsp { }`: `firmware`, `memory`, `memory-size`; and on the SoCs whose DSP reads a device tree of its own first (the SM8750): `dtb-memory`, `dtb-memory-size`, `dtb-pas`; `audio` ("apm": AudioReach's services, over GPR) with `amdb` and `prm-asks`; the battery manager's property numbers where the DSP's firmware has its own (`battery-temp`, `battery-charge`, `battery-cycles`, `battery-design`, `battery-full`) | `adsp=1` |
+ | `touch-goodix` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `analog-enable`, `vendor-pins`, `coordinates` | `touchscreen=1` |
+ | `touch-ft3658u` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `analog-supply` | `touchscreen=1` |
+ | `speaker-aw88261` | `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `audio-stream`, and on a DSP that speaks AudioReach `audio-stream-2` | `speaker { }`: `sda`, `scl`, `addresses`, `sound-pins`, `sound-function`, and what only some have: `interrupts`, `tdm`, `chip`, `enables`, `resets`, `egpios`, `playing`, `sound-outputs`, `tolerate-missing`, `clock-with-samples` | `speaker_probe=N looks; sound=N with adsp=1` |

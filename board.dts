@@ -134,6 +134,14 @@
 		// This DSP's audio services are AudioReach's, not APR's: the tree has no qcom,apr, but qcom,gpr on the channel
 		// adsp_apps with qcom,q6apm under it, and the DSP opens adsp_apps, never apr_audio_svc
 		audio = "apm";
+		// The battery manager behind the DSP has its properties by number, and the numbers are this DSP firmware's (Linux's
+		// qcom_battmgr.c, sm8350; the vendor's oplus_hal_adsp.h): with the SM7325's, one more from the temperature on, the
+		// temperature read 2 -- property 13 there is the technology: lithium ion
+		battery-temp = <12>;
+		battery-charge = <14>;
+		battery-cycles = <15>;
+		battery-design = <16>;
+		battery-full = <17>;
 		// What Android's own audio asks of this DSP, which speaks AudioReach, before any graph (the eighth patch of kernel/series): its modules registered by its own data -- the MODM chunk of its ODM ACDB (/odm/etc/acdbdata/
 		// acdb_cal.acdb at 0x38468e: three modules for the ADSP, nlc_bgth_v1_5.so, capi_v3_oprec.so and libktveffect.so),
 		// fw-audio/amdb_reg.bin --, and its two first asks of the resource manager, word for word as they were caught on the wire

@@ -7,3 +7,4 @@
 0006-bluetooth-the-wcn7850-on-the-uart-packing-sleep-clock-retries-and-the-state.patch
 0007-wifi-the-wcn7850-on-the-first-pcie-controller-its-firmware-over-mhi-and-ath12k.patch
 0008-audio-the-dsps-device-tree-image-audioreach-over-gpr-and-the-sound-through-a-graph.patch
+0009-battery-the-dsp-s-battery-manager-asked-by-its-firmware-s-property-numbers.patch
