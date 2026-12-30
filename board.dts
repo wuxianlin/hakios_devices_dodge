@@ -11,7 +11,7 @@
 	// (Documentation/porting.md goes through them in the order to try); each is started only with its
 	// boot argument, most with a level that only looks.
 	features = "touch-synaptics", "display-scan", "buttons-pmic", "bluetooth-wcn-uart", "wifi-wcn7850", "adsp",
-	           "speaker-aw88261", "haptic-pmih010x", "torch-pm8350c";
+	           "speaker-aw88261", "haptic-pmih010x", "torch-pm8350c", "gpu-a830";
 
 	// The panel: qcom,mdss_dsi_panel_AA569_P_3_A0019_dsc_cmd ("AA569 P 3 A0019 dsc cmd mode panel")
 	backlight {
@@ -118,6 +118,11 @@
 		// is downloaded, or is told by boot-arg wifi_rev=10 (2026-11-27).
 	};
 
+	// The temperature, read once a second (Documentation/thermal.md): for the GPU's speed (adreno8_hfi.c's tick asks
+	// darwin_thermal_hottest()); nothing is held back (thermal=1, the default)
+	thermal {
+	};
+
 	// The flashlight: the flash LED module of the PM8550 (its channel 0 is the rear flash) and that PMIC's temperature
 	// alarm, for the feature "torch-pm8350c" (drivers/video/torch.c: the module is the PM8350C's kin; where it is, is data)
 	torch {
@@ -194,7 +199,8 @@
 		fastboot-product = "sun";    // what `fastboot getvar product` answers in its bootloader
 		cpus = <8>;
 		bootargs = "backlight=2", "launchd_unsecure_cache=1", "touchscreen=1", "synaptics_v1=1", "buttons=1", "bt=2",
-			"bt_retry=2", "pcie_step=15", "wifi_lx=2", "wifi_station=1", "adsp=1", "sound=4", "haptic=4", "torch=3", "bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
+			"bt_retry=2", "pcie_step=15", "wifi_lx=2", "wifi_station=1", "adsp=1", "sound=4", "haptic=4", "torch=3", "adreno8=23", "adreno8_keep=1",
+			"adreno8_secure_preflight=4", "adreno8_speed=3", "bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
 		                 // (touchscreen=1); the touch controller speaks TouchComm version 1 as the
 		                 // S3910 frames it (the third patch of kernel/series); the keys are read and
 		                 // posted (buttons=1); Bluetooth's controller is powered, identified, given its
@@ -210,7 +216,10 @@
 		                 // AudioReach's audio services over GPR (adsp=1) --, and what Darwin plays goes
 		                 // through a graph of the kernel's own to the speakers for the whole run (sound=4);
 		                 // and the vibration motor on the PMIC's haptics block is iOS's for the run (haptic=4), as
-		                 // is the flashlight (torch=3: Control Center's button through /dev/darwin-torch);
+		                 // is the flashlight (torch=3: Control Center's button through /dev/darwin-torch); the Adreno 830 is
+		                 // woken through all of its steps and kept for the system to draw with (adreno8=23 adreno8_keep=1), the
+		                 // secure preflight in its fourth mode and the speed following the SoC's temperature (adreno8_speed=3;
+		                 // thermal { }: a run that brought the GPU up needs the loader's cold reset before the next);
 		                 // iOS's launchd takes
 		                 // its jobs from the cache the system image carries without the .sig and AMFI
 		                 // (its boot task launchd_cache_loader: without the argument it aborts, "Unable

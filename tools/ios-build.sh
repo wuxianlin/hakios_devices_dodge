@@ -11,8 +11,8 @@
 #                  (HAKIOS_IOS=DIR docker/run.sh mounts it as build/ios27)
 #   IOS=DIR        where it is unpacked and what is made of it (default: build/iosNN, NN the IPSW's major version -- build/ios27
 #                  for 27.2 --: the tree's mkjobs.py reads the Darwin version from the name of that directory)
-#   FW="fw-bt ..."     the fw-*/ directories whose files go into the small image's /fw (default fw-bt fw-wifi/peach_v2:
-#                  Bluetooth's and the WCN7850's); the audio DSP's image is the system image's /fw (the system step)
+#   FW="fw-bt ..."     the fw-*/ directories whose files go into the small image's /fw (default fw-bt fw-wifi/peach_v2 fw-gpu:
+#                  Bluetooth's, the WCN7850's and the Adreno 830's); the audio DSP's image is the system image's /fw (the system step)
 #   IMAGE=ram|flash   the system image: ram (the default) is the chosen files of the IPSW, what ./bench sends into the phone's
 #                  memory once and the kernel mounts as its root file system (/dev/md0: mkimage26.py --prune, 4.2 GB);
 #                  flash is the system volume as it is, for a phone that keeps it on its own storage (mkimage26.py
@@ -111,15 +111,17 @@ PY
 		# firmware/BOARD/fw/ of the tree into the image.  fw-bt: the Bluetooth controller's (bluetooth { } of board.dts
 		# names the files); fw-wifi/peach_v2: the WCN7850's, the second revision's (wifi { }: its image booted over MHI, its
 		# board data, its regulatory database, its microcodes); the others when their drivers come.  The audio DSP's image
-		# (fw-audio, 45 MB) is not here: the loader takes 63 MB of a run's payload, kernel and small image together, so it is
+		# fw-gpu: the Adreno 830's (adreno { } of the SoC file: its GMU's firmware gen80000_gmu.bin, the 3D core's SQE and AQE
+		# microcodes, the zap shader gen80000_zap.mbn).  The audio DSP's image (fw-audio, 45 MB) is not here: the loader takes
+		# 63 MB of a run's payload, kernel and small image together, so it is
 		# the system image's /fw (the system step: AUDIO_FW), where drivers/soc/adsp.c reads it once the root is mounted
-		for dir in ${FW:-fw-bt fw-wifi/peach_v2}; do
+		for dir in ${FW:-fw-bt fw-wifi/peach_v2 fw-gpu}; do
 			[ -d "$REPO/$dir" ] || { echo "ios-build.sh: no $REPO/$dir" >&2; exit 1; }
 		done
 		# (what an earlier run left there is gone first: the list is the directory's whole content)
 		rm -rf "$TREE/firmware/$BOARD/fw"
 		mkdir -p "$TREE/firmware/$BOARD/fw"
-		for dir in ${FW:-fw-bt fw-wifi/peach_v2}; do
+		for dir in ${FW:-fw-bt fw-wifi/peach_v2 fw-gpu}; do
 			cp "$REPO/$dir"/* "$TREE/firmware/$BOARD/fw/"
 		done
 		# the network the radio joins as the kernel starts (wifi { }, drivers/net/wifi.c: the name and the passphrase): this
@@ -127,7 +129,7 @@ PY
 		if [ -f "$REPO/fw-wifi/network" ]; then
 			install -m 0600 "$REPO/fw-wifi/network" "$TREE/firmware/$BOARD/fw/network"
 		fi
-		echo "== the phone's firmware for the small image: $(find "$TREE/firmware/$BOARD/fw" -type f | wc -l) files, from ${FW:-fw-bt fw-wifi/peach_v2}$([ -f "$TREE/firmware/$BOARD/fw/network" ] && echo ', and the network')"
+		echo "== the phone's firmware for the small image: $(find "$TREE/firmware/$BOARD/fw" -type f | wc -l) files, from ${FW:-fw-bt fw-wifi/peach_v2 fw-gpu}$([ -f "$TREE/firmware/$BOARD/fw/network" ] && echo ', and the network')"
 		;;
 	small)
 		echo "== the small image"

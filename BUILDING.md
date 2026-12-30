@@ -133,8 +133,8 @@ HAKIOS_IOS=DIR docker/run.sh     # the container with an IPSW unpacked elsewhere
 docker/build.sh image            # every step; `docker/build.sh image small system`: some of them
 ```
 
-The small image carries the phone's firmware as `/fw` (`docker/build.sh image fw small` once the firmware is there: `fw-bt/`
-and `fw-wifi/peach_v2/` by default, `FW=` names the directories; what an earlier run left there is gone first) -- the Bluetooth
+The small image carries the phone's firmware as `/fw` (`docker/build.sh image fw small` once the firmware is there: `fw-bt/`,
+`fw-wifi/peach_v2/` and `fw-gpu/` by default, `FW=` names the directories; what an earlier run left there is gone first) -- the Bluetooth
 driver reads its controller's patch and configuration from it, and the radio's bring-up its firmware, board data, regulatory
 database and microcodes --, and, where this clone has `fw-wifi/network` (never committed: `.gitignore`), the network's name and
 passphrase as `/fw/network`, which the radio joins as the kernel starts.  It also carries configd's preference by which iOS gives the
@@ -216,7 +216,9 @@ inet 192.168.1.107 netmask 255.255.255.0` (`keep_words=pcie,lx:,wifi,ath12k,sta:
 AUTHENTICATED THE IMAGE AND LET THE AUDIO DSP OUT OF RESET`, `adsp: THE AUDIO DSP SAYS IT IS UP`, `adsp: 11: THE AUDIO SERVICES ARE UP`,
 `adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (AudioReach, over GPR)`, `sound: THE AUDIOREACH PLAYBACK RUNS`, `sound: Darwin
 plays: the amplifiers are started`, `speaker: THE AMPLIFIER 0x35, slot 1 RUNS`, `sound: the feeder stops` (`keep_words=adsp,sound,speaker`); and the motor, `haptic: the driver and boost converter are configured`,
-`haptic: THE MOTOR PLAYS WHAT IOS PLAYS`, `haptic: tap 1:` (`keep_words=haptic`); with
+`haptic: THE MOTOR PLAYS WHAT IOS PLAYS`, `haptic: tap 1:` (`keep_words=haptic`); and the GPU, `adreno8: 3: THE CX HALF IS UP`,
+`adreno8: 11: GMU firmware started`, `adreno8: 12: THE GMU'S MESSAGE QUEUES ARE UP`, `adreno8: 13: THE FIRMWARE HAS ITS ORDERS`, `adreno8: 22: completed`,
+`adreno8: DarwinGPU registered with A830 BOs and standard HWSCHED submission` (`keep_words=adreno8`); with
 `adsp=1` the DSP's steps go to the kernel's own log alone and the loader's has the few lines that say how it went -- `adsp_loud=1` has the
 steps in the loader's too, as the runs that brought it up had).  `launchd_unsecure_cache=1` (in `boot { }` of `board.dts`) is
 what lets launchd take the jobs of the system image without Apple's signature and AMFI: without it its boot task

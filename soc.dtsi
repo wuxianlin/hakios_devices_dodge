@@ -163,6 +163,23 @@
 		sm-branch-sequence = <0x04 0x1c 0x24 0x2c 0x00 0x00 0x00>; // ... and its branches': qcom,pcie-sm-branch-seq
 	};
 
+	// The Adreno 830's blocks (qcom,kgsl-3d0@3d00000 and what hangs on it), for the feature "gpu-a830": woken step by step from
+	// nothing (drivers/gpu/adreno8*.c, the phone's own numbers the driver's).  The tree's reg-names; none of this SoC's GMU has
+	// the PDC block the older ones do (pdc = 0: not looked at).  zap: where TrustZone sets the 3D core's microcode up, through
+	// PAS 13 (adreno8_zap.c)
+	adreno {
+		gpu = <0x03d00000>;             // qcom,kgsl-3d0, reg "kgsl_3d0_reg_memory" (0x40000)
+		gmu = <0x03d37000>;             // qcom,gmu, reg "gmu" (0x68000; the OCS and PDC registers are within it)
+		gpucc = <0x03d90000>;           // the GPU's clock controller (qcom,sun-gpucc, 0x9800)
+		cx-misc = <0x03d9e000>;         // qcom,kgsl-3d0, reg "cx_misc" (0x2000)
+		rscc = <0x03d50000>;            // qcom,kgsl-3d0, reg "rscc" (0x10000)
+		smmu = <0x03da0000>;            // the GPU's SMMU (kgsl-smmu@3da0000, qcom,kgsl-smmu-v2)
+		pdc = <0x0>;                    // none on this SoC
+		qfprom = <0x221c8000>;          // the fuses (qcom,sun-qfprom@221c8000), where the speed and gaming bins are
+		zap = <0x9b09a000>;             // the zap shader's region, where TrustZone sets the 3D core's microcode up (gen80000_zap.mbn
+		                                // through PAS 13: drivers/gpu/adreno8_zap.c)
+	};
+
 	// The SMMU between the SoC's devices and memory, for the part drivers that give a device its addresses
 	// (the speakers' audio path, the cameras, Wi-Fi). The GPU's own is in adreno { }.
 	smmu {
@@ -191,6 +208,15 @@
 	// Temperature, for a board's thermal { }.
 	thermal {
 		tsens = <0x0c228000 0x0c229000 0x0c22a000 0x0c22b000>; // the TSENS controllers (at most eight), reg "tsens_tm_physical"
+	};
+
+	// The firmware's performance domains over SCMI (cpu_scp_lpri0: the CPUCP's), for thermal { } of the board file and
+	// scmi_perf=N: the messages' shared memory, the mailbox's "tx" region (its "rx" one is at 0x16430000: not ours to read),
+	// and its channel 0's data register
+	scmi-perf {
+		shmem = <0x17b4e000>;
+		mailbox = <0x17830000>;
+		doorbell = <0x104>;
 	};
 
 	// The low-power audio subsystem's blocks on the microphones' path, for the feature "mic-wcd938x". From the

@@ -1,0 +1,1051 @@
+diff --git a/drivers/gpu/adreno_queue.c b/drivers/gpu/adreno_queue.c
+--- a/drivers/gpu/adreno_queue.c
++++ b/drivers/gpu/adreno_queue.c
+@@ -3,6 +3,8 @@
+  * into the ring to a core that has stopped answering and is started again.
+  */
+ #include "adreno.h"
++#include "gpu_dispatch.h"             /* the service (drivers/iokit/BoardGPU.cpp) asks darwin_gpu_* of whichever driver kept a GPU: the A660's
++                                        * answers are given to the dispatch before the service starts, and taken back when the GPU is */
+ 
+ /* ---- the GPU kept on, for the system to draw with --------------------------------------------------- */
+ 
+@@ -17,7 +19,7 @@
+  *
+  * Boot-arg gpu_recover=1: a submission the core never finishes does not cost the rest of the
+  * run. The core's own half is reset and started again, and what was outstanding is given up
+- * (darwin_gpu_recover() below, which says what is done and which source says so). Without it
++ * (a660_gpu_recover() below, which says what is done and which source says so). Without it
+  * such a submission is only reported, and the GPU stays stopped.
+  */
+ #define GPU_CHIP_ID             (adreno_profile ? (uint64_t)adreno_profile->chip_id : 0x06030500ull)
+@@ -45,23 +47,24 @@ uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every
+  * a panic's in this respect, to see that work.
+  */
+ void
+-darwin_gpu_stop(void)
++a660_gpu_stop(void)
+ {
+ 	if (adreno_is.kept) {
+ 		uint32_t waited = 0;
+ 
+ 		adreno_is.kept = false;                       /* (nothing more is taken) */
++		darwin_gpu_ops_set(NULL);                  /* (nor asked anything through the service) */
+ 		adreno_quiet = false;
+ 		/*
+ 		 * What the core has been given, it finishes first: told to slumber in the middle of a
+ 		 * frame, the GMU may not answer. Half a second at the most; then its bus is halted
+ 		 * for good, and its power switched off from here.
+ 		 */
+-		while (!darwin_gpu_done(gpu_fence) && waited < 5000) {
++		while (!a660_gpu_done(gpu_fence) && waited < 5000) {
+ 			sleep_us(100);
+ 			waited++;
+ 		}
+-		adreno_is.core_stuck = !darwin_gpu_done(gpu_fence);
++		adreno_is.core_stuck = !a660_gpu_done(gpu_fence);
+ 		printf("adreno: the run is about to end: the GPU is given back (%s after %u us)\n",
+ 		    adreno_is.core_stuck ? "STILL AT WORK" : "it had finished what it was given", 100 * waited);
+ 		adreno_block_stop();
+@@ -79,7 +82,7 @@ darwin_adreno_stop(void)
+ }
+ 
+ bool
+-darwin_gpu_ready(void)
++a660_gpu_ready(void)
+ {
+ 	return adreno_is.kept;
+ }
+@@ -103,7 +106,7 @@ darwin_adreno_core_mhz(void)
+ 
+ /* The answers to msm's GET_PARAM (Linux's adreno_get_param for this GPU; the numbers are msm_drm.h's). */
+ bool
+-darwin_gpu_parameter(uint32_t which, uint64_t *value)
++a660_gpu_parameter(uint32_t which, uint64_t *value)
+ {
+ 	if (adreno_profile == NULL) { return false; }
+ 	switch (which) {
+@@ -211,7 +214,7 @@ adreno_queue_start(void)
+ 
+ /* How far the 3D core has got. */
+ bool
+-darwin_gpu_done(uint32_t fence)
++a660_gpu_done(uint32_t fence)
+ {
+ 	volatile uint32_t *word = (volatile uint32_t *)(adreno_core_scratch.memory + GPU_FENCE_AT);
+ 
+@@ -220,7 +223,7 @@ darwin_gpu_done(uint32_t fence)
+ }
+ 
+ uint32_t
+-darwin_gpu_last(void)
++a660_gpu_last(void)
+ {
+ 	return gpu_fence;
+ }
+@@ -278,7 +281,7 @@ gpu_times(void)
+  * many of those took it under 0.1, 0.25, 0.5, 1, 2, 4 milliseconds and longer.
+  */
+ void
+-darwin_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
++a660_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
+ {
+ 	gpu_times();
+ 	*microseconds = gpu_ticks * 10 / 192;
+@@ -340,7 +343,7 @@ gx_on(const char *when)
+  * full and the core is not reading it.
+  */
+ uint32_t
+-darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
++a660_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+ {
+ 	uint32_t wanted, room = 0;
+ 
+@@ -351,7 +354,7 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
+ 
+ 	/*
+ 	 * (the run is ending, or has given the GPU back: its core has no power, and a register of it would hang the bus. The
+-	 * caller holds the lock darwin_gpu_stop() is called under, so what it sees here stays so until it lets go; a
++	 * caller holds the lock a660_gpu_stop() is called under, so what it sees here stays so until it lets go; a
+ 	 * submission that looked before taking the lock -- BoardGPU.cpp's externalMethod -- is turned away here.)
+ 	 */
+ 	if (!adreno_is.kept || !gx_on("a submission")) {
+@@ -399,7 +402,7 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
+ 
+ /* where the command processor is in its two levels of command buffers (the GPU's addresses; 0: in none) */
+ void
+-darwin_gpu_ib(uint64_t ib[2])
++a660_gpu_ib(uint64_t ib[2])
+ {
+ 	if (!adreno_is.kept || !gx_on("where the command processor is")) {
+ 		ib[0] = ib[1] = 0;
+@@ -411,7 +414,7 @@ darwin_gpu_ib(uint64_t ib[2])
+ 
+ /* A submission does not come back: what the 3D core and its SMMU context say. */
+ void
+-darwin_gpu_report(const char *why)
++a660_gpu_report(const char *why)
+ {
+ 	uint32_t context = adreno_smmu_context(&adreno_core_space);
+ 
+@@ -491,7 +494,7 @@ darwin_gpu_report(const char *why)
+  * register it writes. Once per hang, that is evidence rather than noise.
+  */
+ bool
+-darwin_gpu_recover(void)
++a660_gpu_recover(void)
+ {
+ 	uint32_t fence_status;
+ 
+@@ -573,3 +576,25 @@ darwin_gpu_recover(void)
+ 	    gpu_recoveries, gpu_recoveries == 1 ? "" : "s", gpu_fence);
+ 	return true;
+ }
++
++/* The A660's answers to the service (gpu_dispatch.h): the functions of this file and adreno_address.c under the names the dispatch
++ * took from them.  Given before the service starts (adreno.c), taken back when the GPU is (a660_gpu_stop()). */
++const struct darwin_gpu_ops a660_gpu_ops = {
++	.ready = a660_gpu_ready,
++	.parameter = a660_gpu_parameter,
++	.address = a660_gpu_address,
++	.address_free = a660_gpu_address_free,
++	.space = a660_gpu_space,
++	.map = a660_gpu_map,
++	.mapped = a660_gpu_mapped,
++	.unmap = a660_gpu_unmap,
++	.to_memory = a660_gpu_to_memory,
++	.submit = a660_gpu_submit,
++	.done = a660_gpu_done,
++	.last = a660_gpu_last,
++	.worked = a660_gpu_worked,
++	.ib = a660_gpu_ib,
++	.report = a660_gpu_report,
++	.recover = a660_gpu_recover,
++	.stop = a660_gpu_stop,
++};
+diff --git a/drivers/gpu/adreno_address.c b/drivers/gpu/adreno_address.c
+--- a/drivers/gpu/adreno_address.c
++++ b/drivers/gpu/adreno_address.c
+@@ -12,7 +12,7 @@
+  * ring at 0x01000000, the microcode at 0x01100000, the scratch page at 0x01200000, the test's
+  * target at 0x10000000 -- and those are constants and not allocations: there is one of each
+  * for the whole run. From GPU_ADDRESSES_START up the addresses are handed out a buffer at a
+- * time by darwin_gpu_address() out of gpu_free, which is this driver's whole allocator: a
++ * time by a660_gpu_address() out of gpu_free, which is this driver's whole allocator: a
+  * list of what is not in use, lowest first, first fit, coalesced when given back.
+  *
+  * That division of labour is Linux's msm, not an invention here. There the kernel picks an
+@@ -94,11 +94,11 @@ adreno_addresses_start(void)
+ 
+ /*
+  * Addresses for a buffer of so many bytes; 0: none left. The address is the buffer's from here
+- * until darwin_gpu_address_free(): nothing moves a live buffer, which is what userspace is
++ * until a660_gpu_address_free(): nothing moves a live buffer, which is what userspace is
+  * promised when it asks MSM_INFO_GET_IOVA once and keeps the answer (as freedreno does).
+  */
+ uint64_t
+-darwin_gpu_address(uint64_t size)
++a660_gpu_address(uint64_t size)
+ {
+ 	/*
+ 	 * (a size of 0, or one within a granule of 2^64, made a span of 0: an address given and not taken from the free
+@@ -128,7 +128,7 @@ darwin_gpu_address(uint64_t size)
+ }
+ 
+ void
+-darwin_gpu_address_free(uint64_t address, uint64_t size)
++a660_gpu_address_free(uint64_t address, uint64_t size)
+ {
+ 	unsigned at;
+ 
+@@ -178,7 +178,7 @@ darwin_gpu_address_free(uint64_t address, uint64_t size)
+  * which is the distance to the one way this allocator fails: at 1024 it starts losing them.
+  */
+ void
+-darwin_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
++a660_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
+     uint32_t *refused)
+ {
+ 	*largest = 0;
+@@ -196,14 +196,14 @@ darwin_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *ho
+ }
+ 
+ /*
+- * One 4K page of ours at an address of the 3D core's; after the last of a buffer's, darwin_gpu_mapped(). A page the
++ * One 4K page of ours at an address of the 3D core's; after the last of a buffer's, a660_gpu_mapped(). A page the
+  * kernel does not manage (not memory it hands out: a carve-out, or a device's registers) is said, the first few of a
+  * run: a 3D core writing where no memory answers would stop the bus behind it, every core of the SoC with it.
+  */
+ static unsigned gpu_unmanaged_said;
+ 
+ bool
+-darwin_gpu_map(uint64_t address, uint64_t phys, bool read_only)
++a660_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ {
+ 	if (gpu_unmanaged_said < 8 && !pmap_valid_page((ppnum_t)(phys >> PAGE_SHIFT))) {
+ 		gpu_unmanaged_said++;
+@@ -214,13 +214,13 @@ darwin_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ }
+ 
+ void
+-darwin_gpu_mapped(void)
++a660_gpu_mapped(void)
+ {
+ 	adreno_space_commit(&adreno_core_space);
+ }
+ 
+ bool
+-darwin_gpu_unmap(uint64_t address, uint64_t size)
++a660_gpu_unmap(uint64_t address, uint64_t size)
+ {
+ 	uint32_t context = adreno_smmu_context(&adreno_core_space);
+ 
+@@ -247,7 +247,7 @@ darwin_gpu_unmap(uint64_t address, uint64_t size)
+ 
+ /* Memory that the 3D core and a program see without this processor's cache in between: out of that cache. */
+ void
+-darwin_gpu_to_memory(void *start, uint64_t size)
++a660_gpu_to_memory(void *start, uint64_t size)
+ {
+ 	adreno_to_memory((vm_offset_t)start, size);
+ }
+diff --git a/drivers/gpu/adreno.c b/drivers/gpu/adreno.c
+--- a/drivers/gpu/adreno.c
++++ b/drivers/gpu/adreno.c
+@@ -90,6 +90,8 @@
+  * vendor kernel agrees on every offset used here, and is the only source for the frequency counter.
+  */
+ #include "adreno.h"
++#include "gpu_dispatch.h"              /* the service (drivers/iokit/BoardGPU.cpp) asks darwin_gpu_* of whichever driver kept a GPU: the A660's
++                                        * answers are given to the dispatch before the service starts, and taken back when the GPU is */
+ 
+ struct adreno_is adreno_is;
+ 
+@@ -390,6 +392,7 @@ darwin_adreno_init(void)
+ 			adreno_queue_start();
+ 			adreno_quiet = true;
+ 			printf("adreno: THE GPU STAYS ON for the system to draw with: the service DarwinGPU\n");
++			darwin_gpu_ops_set(&a660_gpu_ops);        /* (this driver's answers: the service asks them through the dispatch) */
+ 			DarwinGPUStart();
+ 			return;
+ 		}
+diff --git a/drivers/gpu/adreno.h b/drivers/gpu/adreno.h
+--- a/drivers/gpu/adreno.h
++++ b/drivers/gpu/adreno.h
+@@ -28,6 +28,30 @@
+ #include "cache.h"
+ #include "adreno_profile.h"
+ #include "adreno_regs.h"
++#include "gpu_dispatch.h"             /* the service's questions go to whichever driver kept a GPU: this driver's answers are a660_gpu_* */
++
++/*
++ * The A660's answers to the service of drivers/iokit/BoardGPU.cpp (sys/board/gpu.h names them darwin_gpu_*; the dispatch,
++ * gpu_dispatch.c, answers those by these): adreno_queue.c and adreno_address.c, given to the dispatch before the service starts.
++ */
++extern const struct darwin_gpu_ops a660_gpu_ops;
++bool a660_gpu_ready(void);
++bool a660_gpu_parameter(uint32_t which, uint64_t *value);
++uint64_t a660_gpu_address(uint64_t size);
++void a660_gpu_address_free(uint64_t address, uint64_t size);
++void a660_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost, uint32_t *refused);
++bool a660_gpu_map(uint64_t address, uint64_t phys, bool read_only);
++void a660_gpu_mapped(void);
++bool a660_gpu_unmap(uint64_t address, uint64_t size);
++void a660_gpu_to_memory(void *start, uint64_t size);
++uint32_t a660_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
++bool a660_gpu_done(uint32_t fence);
++uint32_t a660_gpu_last(void);
++void a660_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
++void a660_gpu_ib(uint64_t ib[2]);
++void a660_gpu_report(const char *why);
++bool a660_gpu_recover(void);
++void a660_gpu_stop(void);
+ 
+ #include "firmware.h"
+ #include "board.h"
+diff --git a/include/board/gpu.h b/include/board/gpu.h
+--- a/include/board/gpu.h
++++ b/include/board/gpu.h
+@@ -51,6 +51,14 @@ void darwin_gpu_stop(void);
+ uint32_t darwin_adreno_core_mhz(void);
+ void darwin_adreno_minute(void);
+ 
++/*
++ * The service asks darwin_gpu_* of whichever driver kept a GPU: the A660's answers them through the dispatch (drivers/gpu/
++ * gpu_dispatch.h), and so does the Adreno 830's (adreno8_service.c).  Three answers a driver may leave out (gpu_dispatch.h).
++ */
++bool darwin_gpu_retired(uint32_t *timestamp);  /* whether the driver says which submission the GPU retired last, and then which */
++uint32_t darwin_gpu_depth(void);               /* how many submissions may be outstanding at once; 0: the driver does not say */
++uint32_t darwin_gpu_submit_cmds(void);         /* the most command buffers one submission takes; 0: the driver does not say */
++
+ /* ---- drivers/iokit/BoardGPU.cpp ---- */
+ 
+ void DarwinGPUStart(void);
+diff --git a/drivers/power/thermal.c b/drivers/power/thermal.c
+--- a/drivers/power/thermal.c
++++ b/drivers/power/thermal.c
+@@ -97,6 +97,20 @@ static unsigned groups;                         /* how many groups of cores the
+ static bool governed[TH_DOMAINS];               /* ... whose row the governor sets, under our limit */
+ static bool scmi;                               /* the groups are SCMI performance domains (no EPSS) */
+ static volatile int32_t hottest = TH_NONE;
++
++/* Whether a sensor has been read this run, and then the hottest reading of them all, in tenths of a degree: for a driver
++ * with a rule of its own by the temperature (the GPU's speed: adreno8_hfi.c's speed tick). */
++bool
++darwin_thermal_hottest(int32_t *tenths)
++{
++	int32_t t = hottest;
++
++	if (t == TH_NONE) {
++		return false;
++	}
++	*tenths = t;
++	return true;
++}
+ static volatile uint32_t step, most;
+ 
+ #define DARWIN_MMIO_SYNC
+diff --git a/drivers/storage/image.c b/drivers/storage/image.c
+--- a/drivers/storage/image.c
++++ b/drivers/storage/image.c
+@@ -125,9 +125,10 @@ apfs_file(int disk, const uint8_t *base, uint64_t length, const char *dir, const
+ 			goto out;
+ 		}
+ 		if (i == sizeof(kept) / sizeof(kept[0])) {
+-			printf("darwin_image: %s of /dev/md%d: kept %lu files already, no room for a copy of another\n", path, disk,
+-			    (unsigned long)i);
+-			error = ENOSPC;
++			/* (the OnePlus 13, 2026-11-26: 61 files are kept before the Wi-Fi's are asked for, and its fourth was refused --
++			 * the radio never came up.  Read all the same; not kept: a copy for this caller alone, as good as a kept one.) */
++			printf("darwin_image: %s of /dev/md%d: kept %lu files already: read, and not kept\n", path, disk, (unsigned long)i);
++			i = ~(uint32_t)0;
+ 		}
+ 	}
+ 	if (error == 0) {
+@@ -148,14 +149,20 @@ apfs_file(int disk, const uint8_t *base, uint64_t length, const char *dir, const
+ 	apfs_cfile_fini(&cf);
+ 	apfs_nx_close(nx);
+ 	if (error == 0) {
+-		kept[i].disk = disk;
+-		strlcpy(kept[i].path, path, sizeof(kept[i].path));
+-		kept[i].size = fsize;
+-		kept[i].data = data;            /* (last: a reader of the table sees all of it or none) */
++		if (i < sizeof(kept) / sizeof(kept[0])) {
++			kept[i].disk = disk;
++			strlcpy(kept[i].path, path, sizeof(kept[i].path));
++			kept[i].size = fsize;
++			kept[i].data = data;        /* (last: a reader of the table sees all of it or none) */
++		}
+ 		*size = fsize;
+-	} else if (data != NULL) {
+-		kfree_data(data, (vm_size_t)fsize);
+-		data = NULL;
++	} else {
++		/* (said: a file a driver asked for and did not get is otherwise a name and "0 bytes" in that driver's own words) */
++		printf("darwin_image: %s of /dev/md%d: not read: error %d after %llu of %llu bytes\n", path, disk, error, off, fsize);
++		if (data != NULL) {
++			kfree_data(data, (vm_size_t)fsize);
++			data = NULL;
++		}
+ 	}
+ out:
+ 	lck_mtx_unlock(&image_lock);
+diff --git a/drivers/board/board.h b/drivers/board/board.h
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -76,6 +76,8 @@ enum {
+ 	                                         * windows (drivers/net/pcie.c); where the controller's blocks are is data (pcie { }) */
+ 	DARWIN_HAS_HAPTIC_PMIH010X = 1u << 26,  /* the vibration motor on the PMIH010x's hv-haptics block over SPMI, as the OnePlus 13
+ 	                                         * is wired (drivers/input/haptic_pmih.c; the AW86927's haptic { } is another chip) */
++	DARWIN_HAS_GPU_A830      = 1u << 27,  /* an Adreno 830 (the A830 of the SM8750) behind a GMU of gen8, woken step by step
++	                                         * (drivers/gpu/adreno8*.c); where its blocks are is data (adreno { }, clocks { }, rpmh { }) */
+ };
+ 
+ /* how the panel's light is set (drivers/video/backlight.c) */
+@@ -143,6 +145,8 @@ struct darwin_board {
+ 		uint32_t gpu, gmu, gpucc, cx_misc, rscc, smmu, pdc;
+ 		uint32_t qfprom;                /* the fuses, where the speed and gaming bins are */
+ 		uint32_t tsens;                 /* the TSENS controller with the GPU's two sensors; 0: not read */
++		uint32_t zap;                   /* the zap shader's region, where TrustZone is to set the 3D core's microcode up (the Adreno
++		                                 * 830's: adreno { } zap); 0: none */
+ 	} adreno;
+ 
+ 	/* the GPU (board: gpu { }) */
+diff --git a/tools/boards.py b/tools/boards.py
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -105,7 +105,7 @@ SOC_SCHEMA = {
+     'spmi': {'core': (int, True), 'cnfg': (int, True), 'observer': (int, True), 'channels': (int, False),
+              'ee': (int, False), 'channel_map': (int, False), 'bus': (int, False)},
+     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, True),
+-               'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
++               'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False), 'zap': (int, False)},
+     'pins': {'tlmm': (int, True)},
+     'smmu': {'apps': (int, True), **{key: ([int], False) for key in SMMU_STREAMS}, 'audio_stream_2': ([int], False)},
+     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
+@@ -238,7 +238,7 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
+ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',),
+                  'torch-pm8350c': ('spmi',), 'ddr-rpmh': ('rpmh',),
+                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
+-                 'gpu-a660': ('adreno', 'clocks', 'rpmh'),
++                 'gpu-a660': ('adreno', 'clocks', 'rpmh'), 'gpu-a830': ('adreno', 'clocks', 'rpmh'),
+                  # the part drivers that drive the SoC's pins, switch a bus's clocks on in the GCC, ask RPMh
+                  # for a part's supply, and give a device its addresses in the SMMU
+                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
+@@ -269,6 +269,7 @@ FEATURE_BOOTARGS = {
+     'adsp': 'adsp=1',
+     'display-scan': 'fb_scan=1, the default',
+     'gpu-a660': 'gpu=1',
++    'gpu-a830': 'adreno8=1 looks, one more step each time',
+     'virtio': 'virtio_net=1, virtio_input=1',
+     'touch-goodix': 'touchscreen=1',
+     'touch-ft3658u': 'touchscreen=1',
+@@ -1264,7 +1265,8 @@ def table_text(socs, boards):
+             out += ['\t\t.adreno = {',
+                     f'\t\t\t.gpu = {adreno["gpu"]:#010x}, .gmu = {adreno["gmu"]:#010x}, .gpucc = {adreno["gpucc"]:#010x},',
+                     f'\t\t\t.cx_misc = {adreno["cx_misc"]:#010x}, .rscc = {adreno["rscc"]:#010x}, .smmu = {adreno["smmu"]:#010x},',
+-                    f'\t\t\t.pdc = {adreno["pdc"]:#010x}, .qfprom = {adreno["qfprom"]:#010x}, .tsens = {adreno.get("tsens", 0):#010x},',
++                    f'\t\t\t.pdc = {adreno["pdc"]:#010x}, .qfprom = {adreno["qfprom"]:#010x}, .tsens = {adreno.get("tsens", 0):#010x},'
++                    f' .zap = {adreno.get("zap", 0):#010x},'
+                     '\t\t},']
+         pins = soc.get('pins')
+         if pins:
+diff --git a/arch/arm64/boot/dts/_template/board.dts b/arch/arm64/boot/dts/_template/board.dts
+--- a/arch/arm64/boot/dts/_template/board.dts
++++ b/arch/arm64/boot/dts/_template/board.dts
+@@ -23,6 +23,8 @@
+ 	// interface's counters (fb_scan); needs intf1 in the SoC file's display { }
+ 	// virtio          an emulator's virtio devices (network, tablet, keyboard): for QEMU's board, not a phone
+ 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
++	// gpu-a830        the Adreno 830 behind a GMU of gen8, woken step by step (adreno8=N; drivers/gpu/adreno8*.c: the phone's
++	//                 own numbers are the driver's); needs adreno { } in the SoC file
+ 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
+ 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
+ 	// touch-goodix, touch-ft3658u, touch-spi, touch-synaptics, touch-ft5x06, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
+diff --git a/arch/arm64/boot/dts/_template/soc.dtsi b/arch/arm64/boot/dts/_template/soc.dtsi
+--- a/arch/arm64/boot/dts/_template/soc.dtsi
++++ b/arch/arm64/boot/dts/_template/soc.dtsi
+@@ -68,9 +68,6 @@
+ 		apps = <0x15000000>;            // apps_smmu (the vendor's apps-smmu@15000000; Linux's iommu@15000000)
+ 		audio-stream = <0x1801 0x0>;    // for "speaker-aw88261": the stream the audio DSP reads our samples on,
+ 		                                // ID and mask: the iommus of qcom,msm-audio-ion
+-		audio-stream-2 = <0x1041 0x20>; // optional: a second stream the audio DSP's reads of the sound may come in on (the dais'
+-		                                // other iommus): ID and mask.  Mapped by the sound's path on a DSP that speaks
+-		                                // AudioReach (the board's adsp { } audio = "apm"), by nobody else
+ 		wifi-stream = <0x1c00 0x1>;     // for "wifi-wcn6750": the Wi-Fi DSP's (the iommus of qcom,wpss or its
+ 		                                // remoteproc node)
+ 		camera-stream = <0x800 0x4e0>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
+@@ -184,6 +181,8 @@
+ 		pdc = <0x0b290000>;             // qcom,gmu, reg "kgsl_gmu_pdc_cfg"
+ 		qfprom = <0x00780000>;          // the fuses (qfprom), where the board's gpu { } speed-fuse and gaming-fuse are
+ 		tsens = <0x0c265000>;           // optional: the TSENS controller with the GPU's sensors, read once a minute
++		zap = <0x9b09a000>;             // optional: the zap shader's region, where TrustZone sets the 3D core's microcode up (boards
++		                                // with gpu-a830)
+ 	};
+ 
+ 	// Temperature, for a board's thermal { }.
+diff --git a/Documentation/features.md b/Documentation/features.md
+--- a/Documentation/features.md
++++ b/Documentation/features.md
+@@ -27,6 +27,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
+ | `wifi-wcn7850` | `pins { }`; `clocks { }`; `rpmh { }`; `ipc { }`; `smmu { }`: `wifi-stream`; `pcie { }` | `wifi { }`: `radio-model`, `supplies` with `supply-mv`, `pins`, `endpoint`, `perst`, `clkreq`, `wake`, `sol`, `sw-ctrl-cx`, `sw-ctrl-function`, `pdc`, and for the firmware's boot: `firmware` with `firmware-fnv`, `phy-ucode`, `aux-ucode`, `trace-config` | `pcie_step=N looks; `wifi=1` the radio's driver |
+ | `mic-wcd938x` | `pins { }`; `lpass { }` | `mic { }`: `codec-reset` | `mic=N with adsp=1` |
+ | `display-scan` | `display { }`: `intf1`; `clocks { }`: `gcc-disp-ahb-cbcr`, `dispcc`, `dispcc-mdss-gdscr`, `dispcc-mdss-ahb-cbcr` | nothing | `fb_scan=1, the default` |
++| `gpu-a830` | `adreno { }` (with `zap`); `clocks { }`; `rpmh { }` | -- (the phone's own numbers are the driver's: the OnePlus 13's) | `adreno8=1 looks, one more step each time` |
+ | `gpu-a660` | `adreno { }`; `clocks { }`: `gcc-disp-ahb-cbcr`; `rpmh { }` | `gpu { }`: `model`, `chip-id`, `firmware`, `gmem-kb`, `primitive-fifo`, `hang-cycles`, `speed-fuse`, `gaming-fuse`, `highest-bank-bit`, `gcc-debug-gpucc`, `speeds-khz`, `speed-levels`, `default-speed` | `gpu=1` |
+ | `virtio` | `virtio { }` | nothing | `virtio_net=1, virtio_input=1` |
+ | `cpufreq-scmi` | `scmi-perf { }` | nothing | `scmi_perf=1` |
+diff --git a/Documentation/drivers.md b/Documentation/drivers.md
+--- a/Documentation/drivers.md
++++ b/Documentation/drivers.md
+@@ -60,6 +60,8 @@ global surfaces.
+ | `drivers/video/display_scan.c` | Where the panel's refresh is, from the display controller's counters, for the display driver's timing; and a look at all of that controller for a person. | `display-scan`, `display { }`, `clocks { }` / `fb_scan=`, `display_probe=1` | data; the pipes `display_probe=1` reads are one SoC's |
+ | `drivers/board/bus_watch.c` | Names in the log the register access that never came back, for the drivers of blocks whose clocks come and go. | any | none |
+ | `drivers/gpu/adreno.c`, `drivers/gpu/adreno_queue.c`, `drivers/gpu/adreno_address.c`, `drivers/gpu/adreno_core.c`, `drivers/gpu/adreno_gmu.c`, `drivers/gpu/adreno_firmware.c`, `drivers/gpu/adreno_clock.c`, `drivers/gpu/adreno_memory.c` | Adreno 642/642L bring-up, step by step: clocks, GMU, zap shader, first frame (the steps, the way back and how warm it is; its SMMU and memory). | `gpu-a660`, `gpu { }` / `gpu=1`, `adreno=` | data for a 642 or 642L (`gpu { }`, and `adreno { }` of the SoC file for where its blocks are); another Adreno generation: the driver |
++| `drivers/gpu/adreno8.c` ... `drivers/gpu/adreno8_zap.c`, `drivers/gpu/adreno8_service.c` | The Adreno 830 of the SM8750 behind a GMU of gen8, woken step by step: the fuses and the command database's rail levels, the GPU's clock controller, the CX half's power and clocks, the GMU's firmware and queues, the SMMU in front of the GPU, the 3D core's microcode and the zap shader through TrustZone, to a context's test -- K90's ladder, as the port on the common kernel's tree carried it; and at step 23 the service of `drivers/iokit/BoardGPU.cpp` over it. | `gpu-a830` / `adreno8=` | the OnePlus 13's own numbers are the driver's |
++| `drivers/gpu/gpu_dispatch.c` | The service of `BoardGPU.cpp` asks darwin_gpu_* (sys/board/gpu.h) of whichever driver kept a GPU: each gives its answers to this before the service starts (`darwin_gpu_ops_set()`: the A660's do so in adreno_queue.c, the Adreno 830's in adreno8_service.c), and this hands the questions on; without a GPU every answer is none. | `gpu-a660`, `gpu-a830` | -- |
+ | `drivers/input/input.c` | `/dev/darwin-touch`: the queue of touches and button presses every source feeds. | — | any |
+ | `drivers/input/goodix.c` | Goodix GT9916 or FocalTech FT3680 touch controller on an SPI serial engine. | `touch-goodix` / `touchscreen=1`; `touchscreen=-1` only looks | part; which engine, its clocks, the pins and the supply are data (`touch { }`) |
+ | `drivers/input/synaptics.c` | Synaptics TCM touch controller on SPI (GPIO bitbang, GENI opt-in). | `touch-synaptics` / `touchscreen=1`; `touchscreen=-1` logs reports, posts nothing | part; engine, pins and supplies are data (`touch { }`); chenfeng clock numbers unverified |
+diff --git a/Documentation/boot-args.md b/Documentation/boot-args.md
+--- a/Documentation/boot-args.md
++++ b/Documentation/boot-args.md
+@@ -2,7 +2,7 @@
+ 
+ <!-- GENERATED by tools/bootargs.py from kernel/overlay and kernel/patches: do not edit. `make docs` rewrites it. -->
+ 
+-Every boot argument the kernel reads: 400 of them, by the file that reads them. The text is the comment
++Every boot argument the kernel reads: 423 of them, by the file that reads them. The text is the comment
+ beside the code, so the file named in each heading has the full explanation: ours by its path in this repository,
+ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in their release, where a patch of
+ `kernel/patches/` changes it.
+@@ -10,7 +10,7 @@ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in t
+ - Pass them with `--boot-arg NAME=VALUE` to the boot tool, or in the loader's command line.
+ - An argument that is not given leaves its feature off unless the text says otherwise: drivers of a phone's
+   hardware do nothing until asked.
+-- 13 arguments have no comment naming them yet and show "—".
++- 18 arguments have no comment naming them yet and show "—".
+ - To document an argument, write a comment with `name=` in it next to where it is read, then run `make docs`.
+ - Apple's own boot arguments (`debug=`, `serial=`, `-v` ...) work as in any XNU and are not listed.
+ 
+@@ -36,6 +36,49 @@ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in t
+ | `adreno_watch` | adreno_watch=S after the last step, say once a second for S seconds (default 20) that the machine is still alive, and what was written last |
+ | `gpu` | gpu=1, on the phone and with the GPU's firmware in the small image: the GPU is started while the system starts and kept for the window server to draw with (the service DarwinGPU; "the GPU kept on" below). |
+ 
++### `drivers/gpu/adreno8.c`
++
++| Argument | What the source says |
++| --- | --- |
++| `adreno8` | No GPU access occurs without adreno8=N. |
++| `adreno8_cbscan` | adreno8_cbscan=1 diagnostic only: after the step-8 SMMU read, print context-bank 0-5 and 20 registers (SCTLR, TTBR0, TCR, FSR) and read context 3's SCTLR twice; read-only, the values enter no decision, off unless asked |
++| `adreno8_direct_ring` | adreno8_direct_ring=1 ordinary HFI and one direct ring; stage17/keep1/return0/gmuclk2, secure_preflight0, no only/skip/empty_powerup; raw_nop2 writes back inherited SQE control 0, raw_nop3 stops before SQE, default stops after CP_INIT idle |
++| `adreno8_empty_powerup` | adreno8_empty_powerup=1 stage-17 CP_INIT with a zeroed powerup page; stop after idle; requires keep=1 return=0, no only/skip/raw_nop; default uses the generated list |
++| `adreno8_fine` | adreno8_fine=1 also pause before individual accesses in that step |
++| `adreno8_gmuclk` | adreno8_gmuclk=2 full stages 1..5 or 1..17 and later: highest supported CX/MX WRITE completion; same explicit zero parameters, no preceding ARC READ, keep=1 return=0; retain requests until cold reset; stage 17 and later permit START and CP commands |
++| `adreno8_gpu_stall` | adreno8_gpu_stall=1 diagnostic only: stall faults in GPU contexts 0 and 3; poll fault registers with context fault interrupts disabled; |
++| `adreno8_inflight` | adreno8_inflight=N submissions the context queue may hold ahead of the GPU, 1 to 8 (default 4); 1 waits for each submission before the next, as stage 23 first did |
++| `adreno8_keep` | A GPU kept up (adreno8_keep=1) is given back by the loader's return, while there is a thread to wait in, as the A660's is (drivers/board/adreno.c): the service's end first (adreno8_service.c: the service of BoardGPU.cpp is told under its own lock), then the block, when it may be -- the old tree's ha… |
++| `adreno8_leave` | adreno8_leave=1: a run that reached the GMU's memory is put back at its end (adreno8_leave_stop) instead of kept for a cold reset |
++| `adreno8_only` | adreno8_only=K execute only step K; its prerequisites must already exist in this kernel |
++| `adreno8_pause` | adreno8_pause=MS pause before access groups in the newest step (default 2200 ms) |
++| `adreno8_raw_nop` | adreno8_raw_nop=N stop before CP_INIT: 1=two RAW NOP words, 2=ten RAW NOP words, |
++| `adreno8_return` | adreno8_return=1 return to the resident loader after cleanup; with keep=1, from step 14 on, at the ladder's end On the OnePlus 13 the kernel-overlay has a run that kept the GPU go back to the loader with everything kept, whenever it ends, for its log (the phone is reset before the next boot) |
++| `adreno8_secure_preflight` | adreno8_secure_preflight=N stage-14 secure memory mode. |
++| `adreno8_skip` | adreno8_skip=MASK skip selected steps (bit 0 selects step 1) |
++| `adreno8_speed` | adreno8_speed=N fastest GX speed: 1 (160 MHz) stays at 160 MHz; 2 (222 MHz) or 3 (342 MHz) lets the speed follow its load from 160 MHz up to it in K90 (adreno8_speed_tick); in this kernel the speed stays at 160 MHz, the tick having no reading of the GPU's sensors to go by (adreno8_hfi.c). |
++| `adreno8_watch` | adreno8_watch=S inspect GMU status for S seconds after step 11 or later (default 20) |
++
++### `drivers/gpu/adreno8_gpu.c`
++
++| Argument | What the source says |
++| --- | --- |
++| `adreno8_empty_powerup` | — |
++| `adreno8_raw_nop` | — |
++
++### `drivers/gpu/adreno8_rpmh.c`
++
++| Argument | What the source says |
++| --- | --- |
++| `adreno8_arc_read` | — |
++| `touchscreen` | — |
++
++### `drivers/gpu/adreno8_service.c`
++
++| Argument | What the source says |
++| --- | --- |
++| `gpu_log` | — |
++
+ ### `drivers/gpu/adreno_address.c`
+ 
+ | Argument | What the source says |
+diff --git a/drivers/gpu/Kconfig b/drivers/gpu/Kconfig
+--- a/drivers/gpu/Kconfig
++++ b/drivers/gpu/Kconfig
+@@ -2,6 +2,16 @@
+ 
+ menu "Graphics"
+ 
++config ADRENO_A8XX
++	bool "Adreno 830 GPU (the A830 of the SM8750): started step by step"
++	default y
++	select QCOM_GCC
++	select QCOM_RPMH
++	help
++	  The Adreno 830 behind a GMU of gen8, woken step by step from its fuses and clocks through the GMU's firmware, the
++	  HFI queues, the SMMU and the 3D core to a context's test (drivers/gpu/adreno8*.c, the board's "gpu-a830", adreno8=).
++	  Where its blocks are is the SoC file's adreno { }; its firmware is the phone's own (gen80000_*, fw-gpu/).
++
+ config ADRENO_A6XX
+ 	bool "Adreno 6xx GPU (A660 family): started, and Metal's device for Darwin"
+ 	default y
+diff --git a/arch/arm64/configs/kconfig/bringup.config b/arch/arm64/configs/kconfig/bringup.config
+--- a/arch/arm64/configs/kconfig/bringup.config
++++ b/arch/arm64/configs/kconfig/bringup.config
+@@ -6,12 +6,12 @@
+ # CONFIG_TOUCH_FT5X06 is not set
+ # CONFIG_TOUCH_SPI is not set
+ # CONFIG_ADRENO_A6XX is not set
++# CONFIG_ADRENO_A8XX is not set
+ # CONFIG_WIFI_WCN6750 is not set
+ # CONFIG_AUDIO_DSP is not set
+ # CONFIG_MODEM_SM7325 is not set
+ # CONFIG_SPEAKER_AMPS is not set
+ # CONFIG_HAPTIC is not set
+-# CONFIG_HAPTIC_PMIH010X is not set
+ # CONFIG_IMU_LSM6DSO is not set
+ # CONFIG_CAMERA_SM7325 is not set
+ # CONFIG_BT_WCN_UART is not set
+diff --git a/arch/arm64/configs/kconfig/qemu.config b/arch/arm64/configs/kconfig/qemu.config
+--- a/arch/arm64/configs/kconfig/qemu.config
++++ b/arch/arm64/configs/kconfig/qemu.config
+@@ -12,12 +12,12 @@
+ # CONFIG_TOUCH_FT5X06 is not set
+ # CONFIG_TOUCH_SPI is not set
+ # CONFIG_ADRENO_A6XX is not set
++# CONFIG_ADRENO_A8XX is not set
+ # CONFIG_WIFI_WCN6750 is not set
+ # CONFIG_AUDIO_DSP is not set
+ # CONFIG_MODEM_SM7325 is not set
+ # CONFIG_SPEAKER_AMPS is not set
+ # CONFIG_HAPTIC is not set
+-# CONFIG_HAPTIC_PMIH010X is not set
+ # CONFIG_IMU_LSM6DSO is not set
+ # CONFIG_CAMERA_SM7325 is not set
+ # CONFIG_BT_WCN_UART is not set
+diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -211,6 +211,9 @@ darwin_drivers_init(void)
+ 	if (CONFIG_WIFI_PCIE) {
+ 		darwin_pcie_init();  /* boot-arg pcie_step=N: a radio on the first PCIe controller, after RPMh's and the mailbox's other users */
+ 	}
++	if (CONFIG_ADRENO_A8XX) {
++		darwin_adreno8_init();  /* boot-arg adreno8=N: the Adreno 830, step by step, on boards that list gpu-a830 */
++	}
+ 
+ 	/* storage that is not the phone's own */
+ 	if (CONFIG_VIRTIO_BLK) {
+@@ -230,6 +233,7 @@ void
+ darwin_drivers_stop(void)
+ {
+ 	darwin_adreno_stop();           /* a GPU kept for the system is given back while there is a thread to wait in */
++	darwin_adreno8_stop();          /* ... and the Adreno 830 kept up given back, if it may be */
+ 	darwin_pcie_stop();             /* a radio on PCIe put back, if it was brought up */
+ 	darwin_wifi_stop();
+ 	darwin_adsp_stop();
+@@ -245,6 +249,7 @@ static const struct {
+ 	PUT_AWAY(bt_uart),             /* Bluetooth enable low and its power/clock votes dropped */
+ 	PUT_AWAY(ufs),                 /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
+ 	PUT_AWAY(adreno),              /* the GPU block, if it was started, has tables in memory that is about to be reused */
++	PUT_AWAY(adreno8),             /* the Adreno 830: nothing of it left that can write into memory about to be reused, if it was woken */
+ 	PUT_AWAY(wifi),                /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
+ 	PUT_AWAY(bt_wcn6750),          /* the WCN6750 held in reset, its UART stopped */
+ 	PUT_AWAY(adsp),                /* nor the audio DSP */
+diff --git a/include/board/drivers.h b/include/board/drivers.h
+--- a/include/board/drivers.h
++++ b/include/board/drivers.h
+@@ -52,6 +52,7 @@ void darwin_wifi_init(void);           /* wifi=1: the phone's Wi-Fi; wifi_step=N
+ void darwin_adsp_init(void);           /* adsp=1: the audio DSP started and linked; adsp_step=N: the first N steps */
+ void darwin_mpss_init(void);           /* modem=1: the modem started and linked; modem_step=N: the first N steps */
+ void darwin_pcie_init(void);           /* pcie_step=N: a radio on the SoC's first PCIe controller, brought up from nothing */
++void darwin_adreno8_init(void);         /* adreno8=N: the Adreno 830 behind a GMU of gen8, woken step by step (gpu-a830) */
+ void darwin_audio_init(void);          /* /dev/darwin-audio */
+ void darwin_virtio_sound_init(void);   /* virtio_sound=1: QEMU's virtio sound device */
+ void darwin_speaker_init(void);        /* speaker_probe=N: a look at the speaker amplifiers */
+@@ -74,11 +75,14 @@ void darwin_wifi_stop(void);           /* the Wi-Fi DSP shut down, if it was sta
+ void darwin_adsp_stop(void);           /* ... and the audio DSP */
+ void darwin_mpss_stop(void);           /* ... and the modem */
+ void darwin_pcie_stop(void);           /* ... and a radio on PCIe put back, if it was brought up */
++void darwin_adreno8_stop(void);         /* ... and the Adreno 830 kept up given back, if it may be */
+ 
+ /* ---- put away, in this order ---- */
+ 
+ void darwin_ufs_close(void);           /* before the other processors are stopped: no read of the storage in flight from here on */
+ void darwin_pcie_quiesce(void);        /* a radio on PCIe: in reset, off, its votes withdrawn, if it was brought up */
++void darwin_adreno8_quiesce(void);      /* the Adreno 830: nothing of it left that can write into memory about to be reused, if
++                                        * it was woken */
+ void darwin_bt_uart_quiesce(void);
+ unsigned darwin_bt_uart_wait_past_rom(const char *reader);   /* waits while it is so, a minute and a half at most, and says so once
+                                                         * if it did; for a driver of IPCC or of the PMIC's arbiter, before its access */
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,104 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,121 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -127,6 +127,23 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/adreno_address.c	standard
+ +bsd/dev/board/adreno_queue.c	standard
+ +bsd/dev/board/adreno_memory.c	standard
+++bsd/dev/board/adreno8.c	standard
+++bsd/dev/board/adreno8_bo.c	standard
+++bsd/dev/board/adreno8_clock.c	standard
+++bsd/dev/board/adreno8_context.c	standard
+++bsd/dev/board/adreno8_cx.c	standard
+++bsd/dev/board/adreno8_gmu.c	standard
+++bsd/dev/board/adreno8_gpu.c	standard
+++bsd/dev/board/adreno8_hfi.c	standard
+++bsd/dev/board/adreno8_hwsched.c	standard
+++bsd/dev/board/adreno8_memory.c	standard
+++bsd/dev/board/adreno8_rpmh.c	standard
+++bsd/dev/board/adreno8_secure.c	standard
+++bsd/dev/board/adreno8_smmu.c	standard
+++bsd/dev/board/adreno8_translation.c	standard
+++bsd/dev/board/adreno8_zap.c	standard
+++bsd/dev/board/adreno8_service.c	standard
+++bsd/dev/board/gpu_dispatch.c	standard
+ +bsd/dev/board/audio.c	standard
+ +bsd/dev/board/virtio_sound.c	standard
+ +bsd/dev/board/speaker.c	standard
+diff --git a/workbench/drivers_list_test.c b/workbench/drivers_list_test.c
+--- a/workbench/drivers_list_test.c
++++ b/workbench/drivers_list_test.c
+@@ -17,7 +17,7 @@ extern char log_text[];
+ static char started[1024];
+ #define STARTS(name) void name(void); void name(void) { strcat(started, #name " "); }
+ STARTS(darwin_bt_uart_init)
+-STARTS(darwin_bt_wcn6750_init) STARTS(darwin_pcie_init) STARTS(darwin_hid_init)
++STARTS(darwin_bt_wcn6750_init) STARTS(darwin_pcie_init) STARTS(darwin_adreno8_init) STARTS(darwin_hid_init)
+ STARTS(darwin_scmi_perf_init)
+ STARTS(darwin_input_init) STARTS(darwin_cpufreq_init) STARTS(darwin_virtio_input_init) STARTS(darwin_fts_init) STARTS(darwin_synaptics_init)
+ STARTS(darwin_ft5x06_init) STARTS(darwin_touch_spi_init)
+@@ -27,14 +27,14 @@ STARTS(darwin_thermal_init) STARTS(darwin_wifi_init) STARTS(darwin_adsp_init) ST
+ STARTS(darwin_virtio_sound_init) STARTS(darwin_speaker_init) STARTS(darwin_haptic_init) STARTS(darwin_haptic_pmih_init)
+ STARTS(darwin_imu_init) STARTS(darwin_torch_init)
+ STARTS(darwin_camera_init) STARTS(darwin_virtio_blk_init) STARTS(darwin_sparse_init) STARTS(darwin_apfs_check_init)
+-STARTS(darwin_adreno_stop) STARTS(darwin_pcie_stop) STARTS(darwin_wifi_stop) STARTS(darwin_adsp_stop) STARTS(darwin_mpss_stop)
++STARTS(darwin_adreno_stop) STARTS(darwin_adreno8_stop) STARTS(darwin_pcie_stop) STARTS(darwin_wifi_stop) STARTS(darwin_adsp_stop) STARTS(darwin_mpss_stop)
+ 
+ /* the endings: each writes its name down, and the one a scenario names panics, which in the kernel is loader_return() once more */
+ static const char *panics_in;
+ static void panic_in_the_middle(void);
+ #define ENDS(name) void darwin_##name##_quiesce(void); void darwin_##name##_quiesce(void) { \
+ 	strcat(started, #name " "); if (panics_in != NULL && strcmp(panics_in, #name) == 0) { panic_in_the_middle(); } }
+-ENDS(pcie) ENDS(bt_uart) ENDS(ufs) ENDS(adreno) ENDS(wifi) ENDS(bt_wcn6750) ENDS(adsp) ENDS(mpss) ENDS(ddr) ENDS(haptic) ENDS(haptic_pmih)
++ENDS(pcie) ENDS(bt_uart) ENDS(ufs) ENDS(adreno) ENDS(adreno8) ENDS(wifi) ENDS(bt_wcn6750) ENDS(adsp) ENDS(mpss) ENDS(ddr) ENDS(haptic) ENDS(haptic_pmih)
+ ENDS(imu)
+ ENDS(goodix) ENDS(fts) ENDS(synaptics) ENDS(ft5x06) ENDS(touch_spi) ENDS(torch) ENDS(backlight) ENDS(display) ENDS(thermal)
+ ENDS(scmi_perf) ENDS(camera) ENDS(mic) ENDS(virtio_net) ENDS(virtio_input) ENDS(virtio_sound) ENDS(virtio_blk)
+@@ -83,7 +83,8 @@ all_once(const char *touch)
+ 		"darwin_backlight_init ", "darwin_thermal_init ", "darwin_wifi_init ", "darwin_adsp_init ", "darwin_mpss_init ", "darwin_audio_init ",
+ 		"darwin_virtio_sound_init ", "darwin_speaker_init ", "darwin_haptic_init ", "darwin_haptic_pmih_init ", "darwin_imu_init ",
+ 		"darwin_torch_init ", "darwin_camera_init ",
+-		"darwin_virtio_blk_init ", "darwin_sparse_init ", "darwin_apfs_check_init ", "darwin_bt_wcn6750_init ", "darwin_pcie_init ", "darwin_hid_init ",
++		"darwin_virtio_blk_init ", "darwin_sparse_init ", "darwin_apfs_check_init ", "darwin_bt_wcn6750_init ", "darwin_pcie_init ",
++		"darwin_adreno8_init ", "darwin_hid_init ",
+ 	};
+ 
+ 	for (unsigned i = 0; i < sizeof(every) / sizeof(every[0]); i++) {
+@@ -229,11 +230,11 @@ static void
+ stopped_in_order(void)
+ {
+ 	darwin_drivers_stop();
+-	CHECK(strcmp(started, "darwin_adreno_stop darwin_pcie_stop darwin_wifi_stop darwin_adsp_stop darwin_mpss_stop ") == 0, "%s", started);
++	CHECK(strcmp(started, "darwin_adreno_stop darwin_adreno8_stop darwin_pcie_stop darwin_wifi_stop darwin_adsp_stop darwin_mpss_stop ") == 0, "%s", started);
+ }
+ 
+ static const char all_endings[] =
+-    "pcie bt_uart ufs adreno wifi bt_wcn6750 adsp mpss ddr haptic haptic_pmih imu goodix fts synaptics ft5x06 touch_spi torch "
++    "pcie bt_uart ufs adreno adreno8 wifi bt_wcn6750 adsp mpss ddr haptic haptic_pmih imu goodix fts synaptics ft5x06 touch_spi torch "
+     "backlight display thermal scmi_perf camera mic virtio_net virtio_input virtio_sound virtio_blk ";
+ 
+ static void
+diff --git a/workbench/drivers_kconfig_test.c b/workbench/drivers_kconfig_test.c
+--- a/workbench/drivers_kconfig_test.c
++++ b/workbench/drivers_kconfig_test.c
+@@ -15,7 +15,7 @@ extern char log_text[];
+ static char started[1024];
+ #define STARTS(name) void name(void); void name(void) { strcat(started, #name " "); }
+ STARTS(darwin_bt_uart_init)
+-STARTS(darwin_bt_wcn6750_init) STARTS(darwin_pcie_init) STARTS(darwin_hid_init)
++STARTS(darwin_bt_wcn6750_init) STARTS(darwin_pcie_init) STARTS(darwin_adreno8_init) STARTS(darwin_hid_init)
+ STARTS(darwin_scmi_perf_init)
+ STARTS(darwin_input_init) STARTS(darwin_cpufreq_init) STARTS(darwin_virtio_input_init) STARTS(darwin_fts_init) STARTS(darwin_synaptics_init)
+ STARTS(darwin_ft5x06_init) STARTS(darwin_touch_spi_init)
+@@ -25,9 +25,9 @@ STARTS(darwin_thermal_init) STARTS(darwin_wifi_init) STARTS(darwin_adsp_init) ST
+ STARTS(darwin_virtio_sound_init) STARTS(darwin_speaker_init) STARTS(darwin_haptic_init) STARTS(darwin_haptic_pmih_init)
+ STARTS(darwin_imu_init) STARTS(darwin_torch_init)
+ STARTS(darwin_camera_init) STARTS(darwin_virtio_blk_init) STARTS(darwin_sparse_init) STARTS(darwin_apfs_check_init)
+-STARTS(darwin_adreno_stop) STARTS(darwin_pcie_stop) STARTS(darwin_wifi_stop) STARTS(darwin_adsp_stop) STARTS(darwin_mpss_stop)
++STARTS(darwin_adreno_stop) STARTS(darwin_adreno8_stop) STARTS(darwin_pcie_stop) STARTS(darwin_wifi_stop) STARTS(darwin_adsp_stop) STARTS(darwin_mpss_stop)
+ /* (how a run ends is workbench/drivers_list_test.c's) */
+-STARTS(darwin_pcie_quiesce) STARTS(darwin_bt_uart_quiesce) STARTS(darwin_ufs_quiesce) STARTS(darwin_adreno_quiesce) STARTS(darwin_wifi_quiesce)
++STARTS(darwin_pcie_quiesce) STARTS(darwin_bt_uart_quiesce) STARTS(darwin_ufs_quiesce) STARTS(darwin_adreno_quiesce) STARTS(darwin_adreno8_quiesce) STARTS(darwin_wifi_quiesce)
+ STARTS(darwin_bt_wcn6750_quiesce) STARTS(darwin_adsp_quiesce) STARTS(darwin_mpss_quiesce) STARTS(darwin_ddr_quiesce)
+ STARTS(darwin_haptic_quiesce) STARTS(darwin_haptic_pmih_quiesce) STARTS(darwin_imu_quiesce) STARTS(darwin_goodix_quiesce) STARTS(darwin_fts_quiesce)
+ STARTS(darwin_synaptics_quiesce) STARTS(darwin_ft5x06_quiesce) STARTS(darwin_touch_spi_quiesce) STARTS(darwin_torch_quiesce)
+@@ -37,13 +37,14 @@ STARTS(darwin_virtio_sound_quiesce) STARTS(darwin_virtio_blk_quiesce)
+ 
+ /* a kernel of a fragment that leaves the GPU, two of the touch screens' drivers, the modem and QEMU's disk out */
+ #define CONFIG_ADRENO_A6XX      0
++#define CONFIG_ADRENO_A8XX      0
+ #define CONFIG_TOUCH_GOODIX     0
+ #define CONFIG_TOUCH_FT5X06     0
+ #define CONFIG_TOUCH_SPI        0
+ #define CONFIG_MODEM_SM7325     0
+ #define CONFIG_VIRTIO_BLK       0
+ #define CONFIG_APFS_CHECK       0
+-#define KCONFIG_OFF             "TOUCH_GOODIX TOUCH_FT5X06 ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"
++#define KCONFIG_OFF             "TOUCH_GOODIX TOUCH_FT5X06 ADRENO_A6XX ADRENO_A8XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"
+ #define KCONFIG_MADE_OF         "test.config"
+ 
+ #pragma GCC diagnostic ignored "-Wformat"
+@@ -69,7 +70,7 @@ off_is_not_started(void)
+ 	CHECK(strstr(started, "darwin_wifi_init") != NULL && strstr(started, "darwin_ufs_init") != NULL &&
+ 	    strstr(started, "darwin_cpufreq_init") != NULL && strstr(started, "darwin_bt_uart_init") != NULL,
+ 	    "the others are: %s", started);
+-	CHECK(logged("kconfig: made of test.config, without TOUCH_GOODIX TOUCH_FT5X06 ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"),
++	CHECK(logged("kconfig: made of test.config, without TOUCH_GOODIX TOUCH_FT5X06 ADRENO_A6XX ADRENO_A8XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"),
+ 	    "said first: %s", log_text);
+ }
+ 
+diff --git a/workbench/adreno_driver_test.c b/workbench/adreno_driver_test.c
+--- a/workbench/adreno_driver_test.c
++++ b/workbench/adreno_driver_test.c
+@@ -211,6 +211,7 @@ in_memory(const void *table)
+ #include "board/soc.h"
+ const struct cmd_db_header *darwin_soc_cmd_db(void) { return NULL; }    /* (no list of RPMh's: these scenarios ask for no rail) */
+ #include "board/adreno.c"
++#include "board/gpu_dispatch.c"        /* (the service's questions reach the driver through this) */
+ #include "board/adreno_queue.c"
+ #include "board/adreno_address.c"
+ #include "board/adreno_core.c"
+@@ -251,6 +252,7 @@ static void
+ quiesce_second_stream(void)
+ {
+ 	phone();
++	darwin_gpu_ops_set(&a660_gpu_ops);       /* (as the driver gives them before the service starts) */
+ 	need(&adreno_smmu);
+ 	smmu_page = 0x1000;
+ 	smmu_pages = 16;
+@@ -323,25 +325,25 @@ map_fails_between_levels(void)
+ 	CHECK(tables_not_in_memory(&space) == 0 && in_memory(space.tables[3].table), "and after that commit, in memory");
+ }
+ 
+-/* darwin_gpu_unmap() of addresses nothing was mapped at: no tables are made for them */
++/* a660_gpu_unmap() of addresses nothing was mapped at: no tables are made for them */
+ static void
+ unmap_makes_no_tables(void)
+ {
+ 	phone();
+-	CHECK(darwin_gpu_map(0x01000000, 0x80000000, false), "a page is mapped");
++	CHECK(a660_gpu_map(0x01000000, 0x80000000, false), "a page is mapped");
+ 	CHECK(adreno_core_space.table_count == 3, "with three tables (%u)", adreno_core_space.table_count);
+-	darwin_gpu_unmap(0x40000000, 0x10000);
++	a660_gpu_unmap(0x40000000, 0x10000);
+ 	CHECK(adreno_core_space.table_count == 3, "an unmap where nothing was mapped makes none (%u tables)", adreno_core_space.table_count);
+ 	CHECK(adreno_core_space.root[1] == 0, "nor an entry in the root for them: %#llx", (unsigned long long)adreno_core_space.root[1]);
+-	darwin_gpu_unmap(0x01200000, 0x1000);
++	a660_gpu_unmap(0x01200000, 0x1000);
+ 	CHECK(adreno_core_space.table_count == 3, "nor where the level above has a table and the level below none (%u)",
+ 	    adreno_core_space.table_count);
+-	darwin_gpu_unmap(0x01000000, 0x1000);
++	a660_gpu_unmap(0x01000000, 0x1000);
+ 	CHECK(adreno_core_space.table_count == 3 && adreno_core_space.tables[2].table[0] == 0, "the page mapped is unmapped (%#llx)",
+ 	    (unsigned long long)adreno_core_space.tables[2].table[0]);
+ 	allocations = 0;
+ 	fail_allocation = 0;
+-	darwin_gpu_unmap(0x7f00000000ull, 0x4000);
++	a660_gpu_unmap(0x7f00000000ull, 0x4000);
+ 	CHECK(allocations == 0, "and no memory was asked for (%u)", allocations);
+ }
+ 
+diff --git a/workbench/adreno_address_test.c b/workbench/adreno_address_test.c
+--- a/workbench/adreno_address_test.c
++++ b/workbench/adreno_address_test.c
+@@ -79,7 +79,7 @@ static unsigned holes, most;
+ static void
+ look(void)
+ {
+-	darwin_gpu_space(&used, &live, &largest, &holes, &most, &lost, &refused);
++	a660_gpu_space(&used, &live, &largest, &holes, &most, &lost, &refused);
+ }
+ 
+ static void
+@@ -100,18 +100,18 @@ in_order(void)
+ 	uint64_t a, b, c;
+ 
+ 	fresh("");
+-	a = darwin_gpu_address(1);
+-	b = darwin_gpu_address(0x10001);
+-	c = darwin_gpu_address(0x10000);
++	a = a660_gpu_address(1);
++	b = a660_gpu_address(0x10001);
++	c = a660_gpu_address(0x10000);
+ 	CHECK(a == GPU_ADDRESSES_START && b == a + 0x10000 && c == b + 0x20000, "%#llx %#llx %#llx", (unsigned long long)a,
+ 	    (unsigned long long)b, (unsigned long long)c);
+ 	look();
+ 	CHECK(used == 0x40000 && live == 3 && holes == 1 && largest == GPU_ADDRESSES_SIZE - 0x40000, "used %#llx", (unsigned long long)used);
+-	darwin_gpu_address_free(b, 0x10001);
+-	CHECK(darwin_gpu_address(0x20000) == b, "the hole that fits is used first");
+-	darwin_gpu_address_free(a, 1);
+-	darwin_gpu_address_free(c, 0x10000);
+-	darwin_gpu_address_free(b, 0x20000);
++	a660_gpu_address_free(b, 0x10001);
++	CHECK(a660_gpu_address(0x20000) == b, "the hole that fits is used first");
++	a660_gpu_address_free(a, 1);
++	a660_gpu_address_free(c, 0x10000);
++	a660_gpu_address_free(b, 0x20000);
+ 	look();
+ 	CHECK(used == 0 && live == 0 && holes == 1 && largest == GPU_ADDRESSES_SIZE, "all of it in one piece again");
+ }
+@@ -121,11 +121,11 @@ static void
+ refuses(void)
+ {
+ 	fresh("");
+-	CHECK(darwin_gpu_address(0) == 0 && darwin_gpu_address(UINT64_MAX) == 0 && darwin_gpu_address(UINT64_MAX - 0x1ffff) == 0 &&
+-	    darwin_gpu_address(GPU_ADDRESSES_SIZE + 1) == 0, "given");
++	CHECK(a660_gpu_address(0) == 0 && a660_gpu_address(UINT64_MAX) == 0 && a660_gpu_address(UINT64_MAX - 0x1ffff) == 0 &&
++	    a660_gpu_address(GPU_ADDRESSES_SIZE + 1) == 0, "given");
+ 	look();
+ 	CHECK(refused == 4 && live == 0 && used == 0, "%u refused", refused);
+-	CHECK(darwin_gpu_address(GPU_ADDRESSES_SIZE) == GPU_ADDRESSES_START && darwin_gpu_address(1) == 0, "the whole range, and then nothing");
++	CHECK(a660_gpu_address(GPU_ADDRESSES_SIZE) == GPU_ADDRESSES_START && a660_gpu_address(1) == 0, "the whole range, and then nothing");
+ }
+ 
+ /* given back twice: the list stays as it was, and that is said */
+@@ -136,11 +136,11 @@ twice(void)
+ 
+ 	fresh("");
+ 	mark();
+-	a = darwin_gpu_address(0x30000);
+-	darwin_gpu_address(0x10000);
+-	darwin_gpu_address_free(a, 0x30000);
+-	darwin_gpu_address_free(a, 0x30000);
+-	darwin_gpu_address_free(a + 0x10000, 0x10000);
++	a = a660_gpu_address(0x30000);
++	a660_gpu_address(0x10000);
++	a660_gpu_address_free(a, 0x30000);
++	a660_gpu_address_free(a, 0x30000);
++	a660_gpu_address_free(a + 0x10000, 0x10000);
+ 	look();
+ 	CHECK(live == 1 && used == 0x10000 && holes == 2, "live %u, used %#llx", live, (unsigned long long)used);
+ 	CHECK(said("are free already"), "said");
+@@ -154,11 +154,11 @@ guarded(void)
+ 
+ 	mark();
+ 	fresh("gpu_va=2");
+-	a = darwin_gpu_address(0x10000);
+-	b = darwin_gpu_address(0x10000);
++	a = a660_gpu_address(0x10000);
++	b = a660_gpu_address(0x10000);
+ 	CHECK(b == a + 0x20000, "%#llx", (unsigned long long)(b - a));
+-	darwin_gpu_address_free(a, 0x10000);
+-	darwin_gpu_address_free(b, 0x10000);
++	a660_gpu_address_free(a, 0x10000);
++	a660_gpu_address_free(b, 0x10000);
+ 	look();
+ 	CHECK(used == 0 && holes == 1, "the guard goes back with its buffer");
+ 	CHECK(said("left unmapped after every buffer"), "said at the start");
+@@ -173,10 +173,10 @@ too_many_holes(void)
+ 
+ 	fresh("");
+ 	for (unsigned i = 0; i < N; i++) {
+-		address[i] = darwin_gpu_address(1);
++		address[i] = a660_gpu_address(1);
+ 	}
+ 	for (unsigned i = 0; i < N; i += 2) {
+-		darwin_gpu_address_free(address[i], 1);
++		a660_gpu_address_free(address[i], 1);
+ 	}
+ 	look();
+ 	CHECK(holes == 1024 && most == 1024 && lost == (N / 2 - 1023) * 0x10000ull, "%u holes, %#llx lost", holes, (unsigned long long)lost);
+@@ -197,13 +197,13 @@ at_random(void)
+ 		unsigned i = (unsigned)rand() % N;
+ 
+ 		if (buffer[i].size != 0) {
+-			darwin_gpu_address_free(buffer[i].address, buffer[i].size);
++			a660_gpu_address_free(buffer[i].address, buffer[i].size);
+ 			sum -= (buffer[i].size + 0xffff) & ~0xffffull;
+ 			buffer[i].size = 0;
+ 			continue;
+ 		}
+ 		buffer[i].size = 1 + (uint64_t)rand() % (rand() % 4 ? 0x40000 : 0x4000000);
+-		buffer[i].address = darwin_gpu_address(buffer[i].size);
++		buffer[i].address = a660_gpu_address(buffer[i].size);
+ 		if (buffer[i].address == 0) {
+ 			buffer[i].size = 0;
+ 			continue;
+@@ -224,7 +224,7 @@ at_random(void)
+ 	}
+ 	for (unsigned i = 0; i < N; i++) {
+ 		if (buffer[i].size != 0) {
+-			darwin_gpu_address_free(buffer[i].address, buffer[i].size);
++			a660_gpu_address_free(buffer[i].address, buffer[i].size);
+ 		}
+ 	}
+ 	look();
+@@ -236,23 +236,23 @@ static void
+ pages(void)
+ {
+ 	fresh("");
+-	CHECK(darwin_gpu_map(GPU_ADDRESSES_START, 0x80000000, false) && last_attributes == PTE_CORE, "%#llx", (unsigned long long)last_attributes);
+-	CHECK(darwin_gpu_map(GPU_ADDRESSES_START, 0x80000000, true) && last_attributes == (PTE_CORE | PTE_READ_ONLY), "read only");
++	CHECK(a660_gpu_map(GPU_ADDRESSES_START, 0x80000000, false) && last_attributes == PTE_CORE, "%#llx", (unsigned long long)last_attributes);
++	CHECK(a660_gpu_map(GPU_ADDRESSES_START, 0x80000000, true) && last_attributes == (PTE_CORE | PTE_READ_ONLY), "read only");
+ 	managed = false;
+ 	mark();
+-	darwin_gpu_map(GPU_ADDRESSES_START, 0x1000, false);
++	a660_gpu_map(GPU_ADDRESSES_START, 0x1000, false);
+ 	managed = true;
+ 	CHECK(said("a page the kernel does not manage"), "said");
+-	darwin_gpu_mapped();
++	a660_gpu_mapped();
+ 	CHECK(mapped == 3 && committed == 1, "the tables out to memory");
+ 	adreno_is.kept = false;
+-	CHECK(darwin_gpu_unmap(GPU_ADDRESSES_START, 0x4000) && unmapped == 4 && tlb_writes == 0, "the GPU given back: no register touched");
++	CHECK(a660_gpu_unmap(GPU_ADDRESSES_START, 0x4000) && unmapped == 4 && tlb_writes == 0, "the GPU given back: no register touched");
+ 	adreno_is.kept = true;
+ 	tlb_busy = 5;
+-	CHECK(darwin_gpu_unmap(GPU_ADDRESSES_START, 0x4000) && tlb_writes == 2, "the SMMU asked, and waited for");
++	CHECK(a660_gpu_unmap(GPU_ADDRESSES_START, 0x4000) && tlb_writes == 2, "the SMMU asked, and waited for");
+ 	tlb_busy = ~0u;
+ 	mark();
+-	CHECK(!darwin_gpu_unmap(GPU_ADDRESSES_START, 0x4000) && said("may yet reach them"), "one that does not answer");
++	CHECK(!a660_gpu_unmap(GPU_ADDRESSES_START, 0x4000) && said("may yet reach them"), "one that does not answer");
+ 	tlb_busy = 0;
+ }
+ 
+diff --git a/MAINTAINERS b/MAINTAINERS
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -203,6 +203,13 @@ T:	make docs-check
+ T:	workbench/bootargs_test.py
+ D:	Documentation/boot-args.md
+ 
++ADRENO 830, THE
++F:	drivers/gpu/adreno8*.c
++F:	drivers/gpu/adreno8*.h
++F:	drivers/gpu/gpu_dispatch.c
++F:	drivers/gpu/gpu_dispatch.h
++K:	gpu-a830; adreno8=
++
+ GPU AND METAL
+ F:	drivers/gpu/adreno.c
+ F:	drivers/gpu/adreno.h

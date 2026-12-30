@@ -9,3 +9,4 @@
 0008-audio-the-dsps-device-tree-image-audioreach-over-gpr-and-the-sound-through-a-graph.patch
 0009-battery-the-dsp-s-battery-manager-asked-by-its-firmware-s-property-numbers.patch
 0010-haptics-the-motor-on-the-pmih010x-s-haptics-block-over-spmi-and-the-bluetooth-s-start-first.patch
+0011-gpu-the-adreno-830-woken-step-by-step-behind-its-gmu-and-the-service-s-dispatch.patch
