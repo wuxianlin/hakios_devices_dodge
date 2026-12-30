@@ -215,7 +215,8 @@ is the link behind en0`, `lx: THE NETWORK IS JOINED: frames can pass`, `wifi: TH
 inet 192.168.1.107 netmask 255.255.255.0` (`keep_words=pcie,lx:,wifi,ath12k,sta:,net:`); and audio, `adsp: TRUSTZONE HAS
 AUTHENTICATED THE IMAGE AND LET THE AUDIO DSP OUT OF RESET`, `adsp: THE AUDIO DSP SAYS IT IS UP`, `adsp: 11: THE AUDIO SERVICES ARE UP`,
 `adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (AudioReach, over GPR)`, `sound: THE AUDIOREACH PLAYBACK RUNS`, `sound: Darwin
-plays: the amplifiers are started`, `speaker: THE AMPLIFIER 0x35, slot 1 RUNS`, `sound: the feeder stops` (`keep_words=adsp,sound,speaker`; with
+plays: the amplifiers are started`, `speaker: THE AMPLIFIER 0x35, slot 1 RUNS`, `sound: the feeder stops` (`keep_words=adsp,sound,speaker`); and the motor, `haptic: the driver and boost converter are configured`,
+`haptic: THE MOTOR PLAYS WHAT IOS PLAYS`, `haptic: tap 1:` (`keep_words=haptic`); with
 `adsp=1` the DSP's steps go to the kernel's own log alone and the loader's has the few lines that say how it went -- `adsp_loud=1` has the
 steps in the loader's too, as the runs that brought it up had).  `launchd_unsecure_cache=1` (in `boot { }` of `board.dts`) is
 what lets launchd take the jobs of the system image without Apple's signature and AMFI: without it its boot task

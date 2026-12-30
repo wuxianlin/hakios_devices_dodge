@@ -1,0 +1,375 @@
+diff --git a/drivers/board/board.h b/drivers/board/board.h
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -74,6 +74,8 @@ enum {
+ 	DARWIN_HAS_WIFI_WCN7850    = 1u << 25,  /* a WCN7850 radio on the SoC's first PCIe controller, brought up from nothing:
+ 	                                         * the controller's power domains and clocks, the PHY, the link and the endpoint's
+ 	                                         * windows (drivers/net/pcie.c); where the controller's blocks are is data (pcie { }) */
++	DARWIN_HAS_HAPTIC_PMIH010X = 1u << 26,  /* the vibration motor on the PMIH010x's hv-haptics block over SPMI, as the OnePlus 13
++	                                         * is wired (drivers/input/haptic_pmih.c; the AW86927's haptic { } is another chip) */
+ };
+ 
+ /* how the panel's light is set (drivers/video/backlight.c) */
+diff --git a/tools/boards.py b/tools/boards.py
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -246,6 +246,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
+                  'touch-synaptics': ('pins', 'clocks', 'rpmh'),
+                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
+                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
++                 'haptic-pmih010x': ('spmi',),
+                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
+                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                  'wifi-wcn7850': ('pins', 'clocks', 'rpmh', 'ipc', 'smmu', 'pcie'),
+@@ -276,6 +277,7 @@ FEATURE_BOOTARGS = {
+     'touch-spi': 'touchscreen=-1 looks; touchscreen=1',
+     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
+     'haptic-aw86927': 'haptic=N',
++    'haptic-pmih010x': 'haptic=1 looks; haptic=4 is the motor for Darwin',
+     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
+     'imu-bmi160': 'sensors=1 looks; sensors=2 follows the orientation',
+     'torch-pm8350c': 'torch=1 looks; torch=3 is the light for Darwin',
+diff --git a/arch/arm64/boot/dts/_template/board.dts b/arch/arm64/boot/dts/_template/board.dts
+--- a/arch/arm64/boot/dts/_template/board.dts
++++ b/arch/arm64/boot/dts/_template/board.dts
+@@ -18,6 +18,7 @@
+ 	// buttons-pmic    power and volume keys on the PMIC through the SPMI arbiter (buttons=1); needs buttons { },
+ 	// and spmi { } in the SoC file
+ 	// adsp            the audio DSP: sound, and the battery manager behind it (adsp=1); needs adsp { }
++	// haptic-pmih010x the vibration motor on the PMIH010x's haptics block over the SPMI arbiter (haptic=4); needs spmi { }
+ 	// display-scan    a command-mode panel: frames are written ahead of its readout, read from the DSI
+ 	// interface's counters (fb_scan); needs intf1 in the SoC file's display { }
+ 	// virtio          an emulator's virtio devices (network, tablet, keyboard): for QEMU's board, not a phone
+diff --git a/Documentation/features.md b/Documentation/features.md
+--- a/Documentation/features.md
++++ b/Documentation/features.md
+@@ -20,6 +20,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
+ | `touch-ft3658u` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `analog-supply` | `touchscreen=1` |
+ | `speaker-aw88261` | `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `audio-stream`, and on a DSP that speaks AudioReach `audio-stream-2` | `speaker { }`: `sda`, `scl`, `addresses`, `sound-pins`, `sound-function`, and what only some have: `interrupts`, `tdm`, `chip`, `enables`, `resets`, `egpios`, `playing`, `sound-outputs`, `tolerate-missing`, `clock-with-samples` | `speaker_probe=N looks; sound=N with adsp=1` |
+ | `haptic-aw86927` | `pins { }` | `haptic { }`: `sda`, `scl`, `reset`, `interrupt`, `f0-calibration` | `haptic=N` |
++| `haptic-pmih010x` | `spmi { }` | -- (the phone's own numbers are the driver's: the OnePlus 13's) | `haptic=1 looks; haptic=4 is the motor for Darwin` |
+ | `torch-pm8350c` | `spmi { }`: `channels` | `torch { }`: `flash`, `alarm` | `torch=1 looks; torch=3 is the light for Darwin` |
+ | `camera-sm7325` | `spmi { }`: `channels`; `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `camera-stream`; `camera { }` | `camera { }`: `pmic-pins`, `pmic-reset`, `sensors` | `cam=N` |
+ | `wifi-wcn6750` | `rpmh { }`; `pins { }`; `spmi { }`; `ipc { }`; `smmu { }`: `wifi-stream` | `wifi { }`: `radio-model`, `dsp-memory`, `dsp-memory-size` | `wifi=1` |
+diff --git a/Documentation/drivers.md b/Documentation/drivers.md
+--- a/Documentation/drivers.md
++++ b/Documentation/drivers.md
+@@ -127,6 +127,7 @@ side to see it by.
+ | `drivers/sound/mic.c` | The microphones on a WCD938x codec, through the DSP. | `mic-wcd938x` / `mic=N` with `adsp=1` | part; the codec's reset pin is data (`mic { }`), and so are the LPASS blocks and the SoundWire pins (`lpass { }`) |
+ | `drivers/sound/speaker.c` | Two Awinic AW88261 amplifiers on I2C -- or AW88230s (`chip`): their enable and reset pins, the EGPIOs among them, Android's own playing state written as it is. | `speaker-aw88261` / `speaker_probe=` | part; the bus's pins, each amplifier's address and interrupt and the sound's four pins are data (`speaker { }`) |
+ | `drivers/input/haptic.c` | An Awinic AW86927 vibration motor driver. | `haptic-aw86927` / `haptic=` | part; which pins it is on and the motor's calibration are data (`haptic { }`) |
++| `drivers/input/haptic_pmih.c` | A linear resonant actuator on the PMIH010x's hv-haptics block over SPMI (the OnePlus 13's): the driver, its pattern engine and its boost regulator, three peripherals of the PMIC; the motor Darwin plays. | `haptic-pmih010x` / `haptic=` | the OnePlus 13's own numbers are the driver's |
+ | `drivers/video/torch.c` | The flash LED module of a PM8350C. | `torch-pm8350c` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
+ | `drivers/media/camera.c`, `camera_power.c`, `camera_clock.c`, `camera_capture.c`, `camera_sensor.c`, `camera_csiphy.c`, `camera_darwin.c` | cameras on an SM7325 as the board's `camera { }` wires them: sensors (four chips known), CSI, ISP. | `camera-sm7325` / `cam=` | part; each sensor's wiring and supplies, and which is Darwin's back and front camera, are data (`camera { }`), as are where the camera's clocks are in its clock controller and how its PLLs are configured (the SoC file's `camera { }`) |
+ | `drivers/sound/virtio_sound.c` | QEMU's sound device as the sink. | QEMU only | any (QEMU) |
+diff --git a/Documentation/boot-args.md b/Documentation/boot-args.md
+--- a/Documentation/boot-args.md
++++ b/Documentation/boot-args.md
+@@ -2,7 +2,7 @@
+ 
+ <!-- GENERATED by tools/bootargs.py from kernel/overlay and kernel/patches: do not edit. `make docs` rewrites it. -->
+ 
+-Every boot argument the kernel reads: 398 of them, by the file that reads them. The text is the comment
++Every boot argument the kernel reads: 400 of them, by the file that reads them. The text is the comment
+ beside the code, so the file named in each heading has the full explanation: ours by its path in this repository,
+ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in their release, where a patch of
+ `kernel/patches/` changes it.
+@@ -331,6 +331,13 @@ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in t
+ | `haptic_settle` | haptic_settle=N: how much of Darwin's waveform, in frames at 48 kHz, is heard before a tap starts (its loudness says the tap's gain); 256 (5.3 ms of waveform) unless said. 0: by the clock only, SETTLE_US after the waveform's first write. |
+ | `haptic_tap_gain` | haptic_tap_gain=N with 5: every tap at this one gain (1..0x80, Android's; more is taken as 0x80), whatever Darwin's loudness, and as the shortest of Android's short waveforms (1..10, by their lengths in the file), started as soon as Darwin's waveform is heard. 0, the default: taps as above. |
+ 
++### `drivers/input/haptic_pmih.c`
++
++| Argument | What the source says |
++| --- | --- |
++| `haptic` | Nothing is touched unless boot-arg haptic=N asks (the argument the AW86927's driver takes too, drivers/input/haptic.c, which this file stands in for on a board that lists the feature): |
++| `haptic_amp` | and one short direct drive for 30 ms at haptic_amp=N of 255 (0x60 default): a blind test run -- the fault register says whether the motor moved |
++
+ ### `drivers/media/camera.c`
+ 
+ | Argument | What the source says |
+diff --git a/include/board/drivers.h b/include/board/drivers.h
+--- a/include/board/drivers.h
++++ b/include/board/drivers.h
+@@ -56,6 +56,7 @@ void darwin_audio_init(void);          /* /dev/darwin-audio */
+ void darwin_virtio_sound_init(void);   /* virtio_sound=1: QEMU's virtio sound device */
+ void darwin_speaker_init(void);        /* speaker_probe=N: a look at the speaker amplifiers */
+ void darwin_haptic_init(void);         /* haptic=N: the vibration motor */
++void darwin_haptic_pmih_init(void);    /* haptic=N: the vibration motor on the PMIH010x's haptics block over SPMI (haptic-pmih010x) */
+ void darwin_imu_init(void);            /* sensors=N: the motion sensor, the phone's orientation */
+ void darwin_torch_init(void);          /* torch=N: the flashlight */
+ void darwin_camera_init(void);         /* cam=N: the cameras */
+@@ -79,6 +80,8 @@ void darwin_pcie_stop(void);           /* ... and a radio on PCIe put back, if i
+ void darwin_ufs_close(void);           /* before the other processors are stopped: no read of the storage in flight from here on */
+ void darwin_pcie_quiesce(void);        /* a radio on PCIe: in reset, off, its votes withdrawn, if it was brought up */
+ void darwin_bt_uart_quiesce(void);
++unsigned darwin_bt_uart_wait_past_rom(const char *reader);   /* waits while it is so, a minute and a half at most, and says so once
++                                                        * if it did; for a driver of IPCC or of the PMIC's arbiter, before its access */
+ bool darwin_bt_uart_on_rom(void);      /* the Bluetooth's controller is powered and not past its ROM: its firmware not taken yet (from
+                                         * darwin_bt_uart_init() to the identification's end): nothing of IPCC or of the PMIC's arbiter is
+                                         * to be read until it is -- a read then left it silent on its UART for the rest of the boot
+@@ -91,6 +94,7 @@ void darwin_adsp_quiesce(void);
+ void darwin_mpss_quiesce(void);
+ void darwin_ddr_quiesce(void);
+ void darwin_haptic_quiesce(void);
++void darwin_haptic_pmih_quiesce(void); /* the motor's driver module and boost converter disabled, if they were on */
+ void darwin_imu_quiesce(void);
+ void darwin_goodix_quiesce(void);
+ void darwin_fts_quiesce(void);
+diff --git a/drivers/bluetooth/bt_uart.c b/drivers/bluetooth/bt_uart.c
+--- a/drivers/bluetooth/bt_uart.c
++++ b/drivers/bluetooth/bt_uart.c
+@@ -1025,6 +1025,27 @@ darwin_bt_uart_on_rom(void)
+ 	return on_rom != 0;
+ }
+ 
++/*
++ * Waits while the controller is on its ROM -- its patch is half a minute on the UART; a minute and a half at most -- and says so
++ * once if it did.  For a driver of IPCC or of the PMIC's arbiter to call before its access (drivers/input/haptic_pmih.c does at its
++ * thread's start; drivers/soc/adsp.c waits by darwin_bt_uart_on_rom() itself), from a thread's own context.  With bt=0 nothing is
++ * waited for.  How long, in ms.
++ */
++unsigned
++darwin_bt_uart_wait_past_rom(const char *reader)
++{
++	unsigned waited;
++
++	for (waited = 0; waited < 90000 && darwin_bt_uart_on_rom(); waited++) {
++		sleep_ms(1);
++	}
++	if (waited != 0) {
++		darwin_say("bt-uart: %s waited %u ms for the controller to be past its ROM%s\n", reader, waited,
++		    darwin_bt_uart_on_rom() ? " -- it still is" : "");
++	}
++	return waited;
++}
++
+ /* Shared rollback: locks and sleeping are bypassed only at loader return. */
+ static void
+ bt_cleanup(void)
+@@ -1246,6 +1267,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
+ {
+ 	const struct darwin_board *b = darwin_board();
+ 	int mode = 0, fw = 1;
++	bool runs_rom = false;       /* handed to Darwin on its ROM, its firmware not taken: it stays one not to be touched */
+ 	static const uint8_t reset[] = { 1, 3, 0x0c, 0 };
+ 	static const uint8_t getver[] = { 1, 0, 0xfc, 1, 0x19 };
+ 
+@@ -1349,6 +1371,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
+ 		}
+ 		darwin_say("bt-uart: identification complete; no firmware downloaded%s\n", mode != 2 ? "" : W->rampatch == NULL ?
+ 		    " (bluetooth { } names none: the controller runs its ROM)" : " (bt_fw=0)");
++		runs_rom = mode == 2;        /* (handed to Darwin as it is: on its ROM for good, so still not to be touched) */
+ 		if (mode != 2) {
+ 			board_bt_set_state(3);              /* identified only (bt=1): powered down at the run's end */
+ 		}
+@@ -1369,7 +1392,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
+ 	board_bt_set_state(-1);
+ 	on_rom = 0;
+  done:
+-	on_rom = mode == 2;         /* (a controller left to run its ROM -- bt=2 with no firmware to take -- stays one not to be touched) */
++	on_rom = runs_rom;          /* (a controller left to run its ROM -- bt=2 with no firmware to take -- stays one not to be touched) */
+ 	darwin_say("bt-uart: done\n");
+ 	thread_terminate(current_thread());
+ }
+diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -142,6 +142,15 @@ darwin_drivers_init(void)
+ 	if (CONFIG_QCOM_RTC) {
+ 		darwin_rtc_init();  /* the PMIC's clock, read once for process 1: hw.rtc_seconds (rtc=0: not read) */
+ 	}
++	if (CONFIG_BT_WCN_UART) {
++		/*
++		 * Before any other driver's thread begins, and after the clock's one read of the arbiter: the controller is on its ROM from here
++		 * to the identification's end (darwin_bt_uart_on_rom()), and whoever reads IPCC or the PMIC's arbiter waits for that to be over
++		 * (drivers/soc/adsp.c, drivers/input/haptic_pmih.c) -- a read while it is left it silent on its UART for the rest of the boot
++		 * (the OnePlus 13, 2026-11-25).
++		 */
++		darwin_bt_uart_init();  /* boot-arg bt=N: Bluetooth's controller on the UART, powered, identified and given its firmware */
++	}
+ 	if (CONFIG_BATTERY_FROM_LOADER) {
+ 		darwin_battery_init();  /* boot-arg battery=1: the charger's state, from the loader */
+ 	}
+@@ -184,6 +193,9 @@ darwin_drivers_init(void)
+ 	if (CONFIG_HAPTIC) {
+ 		darwin_haptic_init();  /* boot-arg haptic=N: the vibration motor */
+ 	}
++	if (CONFIG_HAPTIC_PMIH010X) {
++		darwin_haptic_pmih_init();  /* boot-arg haptic=N: the PMIH010x's motor, on boards that list haptic-pmih010x */
++	}
+ 	if (CONFIG_IMU_LSM6DSO) {
+ 		darwin_imu_init();  /* boot-arg sensors=N: the motion sensor, the phone's orientation */
+ 	}
+@@ -193,9 +205,6 @@ darwin_drivers_init(void)
+ 	if (CONFIG_CAMERA_SM7325) {
+ 		darwin_camera_init();  /* boot-arg cam=N: the cameras */
+ 	}
+-	if (CONFIG_BT_WCN_UART) {
+-		darwin_bt_uart_init();  /* boot-arg bt=1: Bluetooth UART identification, after RPMh/SPMI users */
+-	}
+ 	if (CONFIG_BT_WCN6750) {
+ 		darwin_bt_wcn6750_init();  /* boot-arg bt=N: a WCN6750 wired as redwood's, for bluetoothd */
+ 	}
+@@ -242,6 +251,7 @@ static const struct {
+ 	PUT_AWAY(mpss),                /* nor the modem */
+ 	PUT_AWAY(ddr),                 /* the vote for the memory's bandwidth taken away */
+ 	PUT_AWAY(haptic),              /* the vibration motor's chip back into reset, if it was let out */
++	PUT_AWAY(haptic_pmih),         /* the motor's driver module and boost converter disabled, if they were on */
+ 	PUT_AWAY(imu),                 /* the motion sensor's chip powered down, if it was switched on */
+ 	PUT_AWAY(goodix),              /* the touch controllers: the polling stopped, the chip powered off, if it was powered up ... */
+ 	PUT_AWAY(fts),
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,103 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,104 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -132,6 +132,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/speaker.c	standard
+ +bsd/dev/board/guard.c	standard
+ +bsd/dev/board/haptic.c	standard
+++bsd/dev/board/haptic_pmih.c	standard
+ +bsd/dev/board/imu.c	standard
+ +bsd/dev/board/torch.c	standard
+ +bsd/dev/board/board.c	standard
+diff --git a/drivers/input/Kconfig b/drivers/input/Kconfig
+--- a/drivers/input/Kconfig
++++ b/drivers/input/Kconfig
+@@ -72,4 +72,13 @@ config HAPTIC
+ 	help
+ 	  The haptic driver chip on I2C and the motor Darwin plays (drivers/input/haptic.c, haptic=).
+ 
++config HAPTIC_PMIH010X
++	bool "The vibration motor on the PMIH010x's haptics block over SPMI"
++	default y
++	help
++	  A linear resonant actuator driven by the hv-haptics block of the PMIC PMIH010x -- three peripherals of it over the SPMI
++	  arbiter, the driver, its pattern engine and its boost regulator --, the motor Darwin plays (drivers/input/haptic_pmih.c,
++	  haptic=, on a board that lists the feature "haptic-pmih010x": the OnePlus 13's).  The AW88261's... the AW86927's driver
++	  above is another chip, on I2C.
++
+ endmenu
+diff --git a/arch/arm64/configs/kconfig/bringup.config b/arch/arm64/configs/kconfig/bringup.config
+--- a/arch/arm64/configs/kconfig/bringup.config
++++ b/arch/arm64/configs/kconfig/bringup.config
+@@ -11,6 +11,7 @@
+ # CONFIG_MODEM_SM7325 is not set
+ # CONFIG_SPEAKER_AMPS is not set
+ # CONFIG_HAPTIC is not set
++# CONFIG_HAPTIC_PMIH010X is not set
+ # CONFIG_IMU_LSM6DSO is not set
+ # CONFIG_CAMERA_SM7325 is not set
+ # CONFIG_BT_WCN_UART is not set
+diff --git a/arch/arm64/configs/kconfig/qemu.config b/arch/arm64/configs/kconfig/qemu.config
+--- a/arch/arm64/configs/kconfig/qemu.config
++++ b/arch/arm64/configs/kconfig/qemu.config
+@@ -17,6 +17,7 @@
+ # CONFIG_MODEM_SM7325 is not set
+ # CONFIG_SPEAKER_AMPS is not set
+ # CONFIG_HAPTIC is not set
++# CONFIG_HAPTIC_PMIH010X is not set
+ # CONFIG_IMU_LSM6DSO is not set
+ # CONFIG_CAMERA_SM7325 is not set
+ # CONFIG_BT_WCN_UART is not set
+diff --git a/workbench/drivers_list_test.c b/workbench/drivers_list_test.c
+--- a/workbench/drivers_list_test.c
++++ b/workbench/drivers_list_test.c
+@@ -24,7 +24,8 @@ STARTS(darwin_ft5x06_init) STARTS(darwin_touch_spi_init)
+ STARTS(darwin_goodix_init) STARTS(darwin_prof_start) STARTS(darwin_buttons_init) STARTS(darwin_rtc_init) STARTS(darwin_battery_init)
+ STARTS(darwin_ufs_init) STARTS(darwin_net_init) STARTS(darwin_display_scan_init) STARTS(darwin_adreno_init) STARTS(darwin_backlight_init)
+ STARTS(darwin_thermal_init) STARTS(darwin_wifi_init) STARTS(darwin_adsp_init) STARTS(darwin_mpss_init) STARTS(darwin_audio_init)
+-STARTS(darwin_virtio_sound_init) STARTS(darwin_speaker_init) STARTS(darwin_haptic_init) STARTS(darwin_imu_init) STARTS(darwin_torch_init)
++STARTS(darwin_virtio_sound_init) STARTS(darwin_speaker_init) STARTS(darwin_haptic_init) STARTS(darwin_haptic_pmih_init)
++STARTS(darwin_imu_init) STARTS(darwin_torch_init)
+ STARTS(darwin_camera_init) STARTS(darwin_virtio_blk_init) STARTS(darwin_sparse_init) STARTS(darwin_apfs_check_init)
+ STARTS(darwin_adreno_stop) STARTS(darwin_pcie_stop) STARTS(darwin_wifi_stop) STARTS(darwin_adsp_stop) STARTS(darwin_mpss_stop)
+ 
+@@ -33,7 +34,8 @@ static const char *panics_in;
+ static void panic_in_the_middle(void);
+ #define ENDS(name) void darwin_##name##_quiesce(void); void darwin_##name##_quiesce(void) { \
+ 	strcat(started, #name " "); if (panics_in != NULL && strcmp(panics_in, #name) == 0) { panic_in_the_middle(); } }
+-ENDS(pcie) ENDS(bt_uart) ENDS(ufs) ENDS(adreno) ENDS(wifi) ENDS(bt_wcn6750) ENDS(adsp) ENDS(mpss) ENDS(ddr) ENDS(haptic) ENDS(imu)
++ENDS(pcie) ENDS(bt_uart) ENDS(ufs) ENDS(adreno) ENDS(wifi) ENDS(bt_wcn6750) ENDS(adsp) ENDS(mpss) ENDS(ddr) ENDS(haptic) ENDS(haptic_pmih)
++ENDS(imu)
+ ENDS(goodix) ENDS(fts) ENDS(synaptics) ENDS(ft5x06) ENDS(touch_spi) ENDS(torch) ENDS(backlight) ENDS(display) ENDS(thermal)
+ ENDS(scmi_perf) ENDS(camera) ENDS(mic) ENDS(virtio_net) ENDS(virtio_input) ENDS(virtio_sound) ENDS(virtio_blk)
+ 
+@@ -76,10 +78,11 @@ static void
+ all_once(const char *touch)
+ {
+ 	static const char *const every[] = {
+-		"darwin_bt_uart_init ", "darwin_input_init ", "darwin_board_init ", "darwin_scmi_perf_init ", "darwin_cpufreq_init ", "darwin_virtio_input_init ", "darwin_prof_start ",
+-		"darwin_buttons_init ", "darwin_rtc_init ", "darwin_battery_init ", "darwin_ufs_init ", "darwin_net_init ", "darwin_display_scan_init ", "darwin_adreno_init ",
++		"darwin_input_init ", "darwin_board_init ", "darwin_scmi_perf_init ", "darwin_cpufreq_init ", "darwin_virtio_input_init ", "darwin_prof_start ",
++		"darwin_buttons_init ", "darwin_rtc_init ", "darwin_bt_uart_init ", "darwin_battery_init ", "darwin_ufs_init ", "darwin_net_init ", "darwin_display_scan_init ", "darwin_adreno_init ",
+ 		"darwin_backlight_init ", "darwin_thermal_init ", "darwin_wifi_init ", "darwin_adsp_init ", "darwin_mpss_init ", "darwin_audio_init ",
+-		"darwin_virtio_sound_init ", "darwin_speaker_init ", "darwin_haptic_init ", "darwin_imu_init ", "darwin_torch_init ", "darwin_camera_init ",
++		"darwin_virtio_sound_init ", "darwin_speaker_init ", "darwin_haptic_init ", "darwin_haptic_pmih_init ", "darwin_imu_init ",
++		"darwin_torch_init ", "darwin_camera_init ",
+ 		"darwin_virtio_blk_init ", "darwin_sparse_init ", "darwin_apfs_check_init ", "darwin_bt_wcn6750_init ", "darwin_pcie_init ", "darwin_hid_init ",
+ 	};
+ 
+@@ -100,8 +103,10 @@ all_once(const char *touch)
+ 	before("darwin_adsp_init ", "darwin_mpss_init ");             /* the modem after the audio DSP, as drivers.c has it */
+ 	before("darwin_buttons_init ", "darwin_bt_uart_init ");
+ 	before("darwin_board_init ", "darwin_rtc_init ");            /* the board says where the clock is */
+-	before("darwin_torch_init ", "darwin_bt_uart_init ");
+-	before("darwin_camera_init ", "darwin_bt_uart_init ");
++	before("darwin_rtc_init ", "darwin_bt_uart_init ");            /* the clock's one read of the arbiter, then the Bluetooth: its flag
++	                                                 * of the controller being on its ROM is up before any other driver's thread begins */
++	before("darwin_bt_uart_init ", "darwin_adsp_init ");            /* ... which the audio DSP's and the motor's waits are by */
++	before("darwin_bt_uart_init ", "darwin_haptic_pmih_init ");
+ 	before("darwin_camera_init ", "darwin_bt_wcn6750_init ");     /* (the same RPMh and pins as the UART's driver) */
+ 	before("darwin_input_init ", "darwin_hid_init ");             /* the queue before the HID devices that feed it */
+ 	before("darwin_audio_init ", "darwin_virtio_sound_init ");    /* the device before its sinks */
+@@ -228,7 +233,7 @@ stopped_in_order(void)
+ }
+ 
+ static const char all_endings[] =
+-    "pcie bt_uart ufs adreno wifi bt_wcn6750 adsp mpss ddr haptic imu goodix fts synaptics ft5x06 touch_spi torch "
++    "pcie bt_uart ufs adreno wifi bt_wcn6750 adsp mpss ddr haptic haptic_pmih imu goodix fts synaptics ft5x06 touch_spi torch "
+     "backlight display thermal scmi_perf camera mic virtio_net virtio_input virtio_sound virtio_blk ";
+ 
+ static void
+diff --git a/workbench/drivers_kconfig_test.c b/workbench/drivers_kconfig_test.c
+--- a/workbench/drivers_kconfig_test.c
++++ b/workbench/drivers_kconfig_test.c
+@@ -22,13 +22,14 @@ STARTS(darwin_ft5x06_init) STARTS(darwin_touch_spi_init)
+ STARTS(darwin_goodix_init) STARTS(darwin_prof_start) STARTS(darwin_buttons_init) STARTS(darwin_rtc_init) STARTS(darwin_battery_init)
+ STARTS(darwin_ufs_init) STARTS(darwin_net_init) STARTS(darwin_display_scan_init) STARTS(darwin_adreno_init) STARTS(darwin_backlight_init)
+ STARTS(darwin_thermal_init) STARTS(darwin_wifi_init) STARTS(darwin_adsp_init) STARTS(darwin_mpss_init) STARTS(darwin_audio_init)
+-STARTS(darwin_virtio_sound_init) STARTS(darwin_speaker_init) STARTS(darwin_haptic_init) STARTS(darwin_imu_init) STARTS(darwin_torch_init)
++STARTS(darwin_virtio_sound_init) STARTS(darwin_speaker_init) STARTS(darwin_haptic_init) STARTS(darwin_haptic_pmih_init)
++STARTS(darwin_imu_init) STARTS(darwin_torch_init)
+ STARTS(darwin_camera_init) STARTS(darwin_virtio_blk_init) STARTS(darwin_sparse_init) STARTS(darwin_apfs_check_init)
+ STARTS(darwin_adreno_stop) STARTS(darwin_pcie_stop) STARTS(darwin_wifi_stop) STARTS(darwin_adsp_stop) STARTS(darwin_mpss_stop)
+ /* (how a run ends is workbench/drivers_list_test.c's) */
+ STARTS(darwin_pcie_quiesce) STARTS(darwin_bt_uart_quiesce) STARTS(darwin_ufs_quiesce) STARTS(darwin_adreno_quiesce) STARTS(darwin_wifi_quiesce)
+ STARTS(darwin_bt_wcn6750_quiesce) STARTS(darwin_adsp_quiesce) STARTS(darwin_mpss_quiesce) STARTS(darwin_ddr_quiesce)
+-STARTS(darwin_haptic_quiesce) STARTS(darwin_imu_quiesce) STARTS(darwin_goodix_quiesce) STARTS(darwin_fts_quiesce)
++STARTS(darwin_haptic_quiesce) STARTS(darwin_haptic_pmih_quiesce) STARTS(darwin_imu_quiesce) STARTS(darwin_goodix_quiesce) STARTS(darwin_fts_quiesce)
+ STARTS(darwin_synaptics_quiesce) STARTS(darwin_ft5x06_quiesce) STARTS(darwin_touch_spi_quiesce) STARTS(darwin_torch_quiesce)
+ STARTS(darwin_backlight_quiesce) STARTS(darwin_display_quiesce) STARTS(darwin_thermal_quiesce) STARTS(darwin_scmi_perf_quiesce)
+ STARTS(darwin_camera_quiesce) STARTS(darwin_mic_quiesce) STARTS(darwin_virtio_net_quiesce) STARTS(darwin_virtio_input_quiesce)
+diff --git a/MAINTAINERS b/MAINTAINERS
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -241,9 +241,10 @@ K:	gpu-a660; gpu=, metal=, metal_cpu=
+ 
+ HAPTICS
+ F:	drivers/input/haptic.c
++F:	drivers/input/haptic_pmih.c
+ F:	drivers/iokit/BoardHaptics.cpp
+ T:	workbench/haptic_driver_test.c
+-K:	haptic-aw86927; haptic=
++K:	haptic-aw86927; haptic-pmih010x; haptic=
+ 
+ IMAGES
+ F:	tools/image.py

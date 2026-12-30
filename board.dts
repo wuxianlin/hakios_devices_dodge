@@ -11,7 +11,7 @@
 	// (Documentation/porting.md goes through them in the order to try); each is started only with its
 	// boot argument, most with a level that only looks.
 	features = "touch-synaptics", "display-scan", "buttons-pmic", "bluetooth-wcn-uart", "wifi-wcn7850", "adsp",
-	           "speaker-aw88261";
+	           "speaker-aw88261", "haptic-pmih010x";
 
 	// The panel: qcom,mdss_dsi_panel_AA569_P_3_A0019_dsc_cmd ("AA569 P 3 A0019 dsc cmd mode panel")
 	backlight {
@@ -187,7 +187,7 @@
 		fastboot-product = "sun";    // what `fastboot getvar product` answers in its bootloader
 		cpus = <8>;
 		bootargs = "backlight=2", "launchd_unsecure_cache=1", "touchscreen=1", "synaptics_v1=1", "buttons=1", "bt=2",
-			"bt_retry=2", "pcie_step=15", "wifi_lx=2", "wifi_station=1", "adsp=1", "sound=4", "bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
+			"bt_retry=2", "pcie_step=15", "wifi_lx=2", "wifi_station=1", "adsp=1", "sound=4", "haptic=4", "bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
 		                 // (touchscreen=1); the touch controller speaks TouchComm version 1 as the
 		                 // S3910 frames it (the third patch of kernel/series); the keys are read and
 		                 // posted (buttons=1); Bluetooth's controller is powered, identified, given its
@@ -202,6 +202,7 @@
 		                 // up beside the system's start -- its device tree's image, then its own, GLINK, and
 		                 // AudioReach's audio services over GPR (adsp=1) --, and what Darwin plays goes
 		                 // through a graph of the kernel's own to the speakers for the whole run (sound=4);
+		                 // and the vibration motor on the PMIC's haptics block is iOS's for the run (haptic=4);
 		                 // iOS's launchd takes
 		                 // its jobs from the cache the system image carries without the .sig and AMFI
 		                 // (its boot task launchd_cache_loader: without the argument it aborts, "Unable
