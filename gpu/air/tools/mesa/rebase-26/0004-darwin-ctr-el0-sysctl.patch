@@ -1,0 +1,36 @@
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -26,13 +26,33 @@
+ #include "util/macros.h"
+ #include "util/u_atomic.h"
+ 
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++
++/* XNU leaves SCTLR_EL1.UCT clear, so CTR_EL0 traps at EL0: build its line-size fields from hw.cachelinesize. */
+ static uint32_t
+ get_ctr_el0(void)
+ {
++   static uint32_t ctr_el0;
++   if (!ctr_el0) {
++      uint64_t line = 0;
++      size_t length = sizeof(line);
++      if (sysctlbyname("hw.cachelinesize", &line, &length, NULL, 0) != 0 || line < 16 || (line & (line - 1)))
++         line = 64;
++      uint32_t words_log2 = __builtin_ctzll(line) - 2;
++      ctr_el0 = (words_log2 << 24) | (words_log2 << 16) | words_log2;
++   }
++   return ctr_el0;
++}
++#else
++static uint32_t
++get_ctr_el0(void)
++{
+    uint32_t ctr_el0;
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
+ }
++#endif
+ 
+ static uint32_t
+ get_ctr_cwg(void)

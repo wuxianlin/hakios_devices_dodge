@@ -1,0 +1,131 @@
+air_run: the guards of rebase-26/0012 as no-ops, so that air_run links.
+
+0012-fd-shadow-guard-probes.patch makes Mesa's util and freedreno call eleven rwa_* functions at their copy and
+map sites. They are defined once, in air_metal.c: that is the AIR library, and air_run is not linked with it. With
+0012, air_run has not linked: the same eleven undefined symbols from LLVM's ld64.lld and from theos' ld64-609 on
+the same objects. The library is not affected (K90's arm64e build, tools/k90auto/build-air.py, builds it alone).
+
+This is the port's patch, not one of K90's: tools/mesa/port/ is applied after rebase-26, and stage-k90.py, which
+brings K90's files over, leaves that directory alone. It adds air_run_guards.c, with the eleven names as no-ops --
+what air_run did before 0012 -- and lists it for air_run only. The library is built without it.
+--- a/src/gallium/drivers/freedreno/meson.build
++++ b/src/gallium/drivers/freedreno/meson.build
+@@ -300,7 +300,7 @@
+ # with the rest of the frontend in src/compiler/air.
+ air_run = executable(
+   'air_run',
+-  files('../../../compiler/air/air_run.c'),
++  files('../../../compiler/air/air_run.c', 'air_run_guards.c'),
+   include_directories : [inc_include, inc_src, include_directories('../../../mesa/glapi'), inc_mesa, inc_gallium,
+                          inc_gallium_aux, inc_gallium_winsys_sw, inc_gallium_winsys,
+                          include_directories('../../drivers')],
+--- /dev/null
++++ b/src/gallium/drivers/freedreno/air_run_guards.c
+@@ -0,0 +1,107 @@
++/*
++ * The copy and map guards of rebase-26/0012-fd-shadow-guard-probes.patch, as no-ops for air_run.
++ *
++ * 0012 makes Mesa's util and freedreno call rwa_*_guard at their copy and map sites. Those are defined once, in
++ * air_metal.c: that is the AIR library (libdarwin-air), and air_run is not linked with it. With 0012, air_run does
++ * not link: the same eleven undefined symbols from LLVM's ld64.lld and from theos' ld64-609, on the same objects
++ * (tools/mk-mesa-air-linux.sh, ninja-air_run.log). air_run's own code does not call them. This file gives air_run
++ * the names and does what air_run did before 0012: nothing here. The library is not built from it (meson.build
++ * lists it for air_run alone), and a process with the library keeps the real guards.
++ *
++ * Not K90's file: the port's (tools/mesa/port/air-run-guards.patch creates it; stage-k90.py leaves tools/mesa/port/
++ * alone). The signatures are air_metal.c's.
++ */
++#include <stdint.h>
++
++/* Prototypes first: Mesa builds with -Werror=missing-prototypes. */
++void rwa_copy_rect_guard(const void *src, long stride, unsigned rows, unsigned len);
++void rwa_copy_box_guard(const void *src, long stride, unsigned x, unsigned y, unsigned w, unsigned h);
++void rwa_copy_record(const void *res, const void *buf, const void *src, unsigned level, unsigned box_y,
++                     unsigned rows, unsigned len);
++void rwa_dst_parts(const void *res, const void *bo, const void *bo_map, uint64_t offset);
++void rwa_map_parts(const void *res, const void *bo, const void *bo_map, uint64_t offset, unsigned rows,
++                   unsigned len);
++void rwa_map_guard(const void *map, const void *transfer, unsigned is_helper, const void *ptr,
++                   const void *staging);
++void rwa_map_unsync_guard(const void *res, const void *bo, const void *bo_map, uint64_t offset,
++                          uint64_t bo_size, unsigned level, unsigned box_y, uint64_t bo_src);
++void rwa_map_anomaly(const void *res, const void *bo, const void *bo_map, uint64_t offset,
++                     uint64_t bo_size, unsigned level, unsigned box_y);
++void rwa_staging_guard(const void *staging_res, const void *bo, const void *bo_map, uint64_t bo_size,
++                       const void *layout_resource);
++void rwa_subdata_guard(const void *data, const void *transfer, unsigned level, unsigned stride, unsigned w,
++                       unsigned h);
++void rwa_subdata_caller(const void *data, const void *ret, const void *self, const void *transfer);
++
++void
++rwa_copy_rect_guard(const void *src, long stride, unsigned rows, unsigned len)
++{
++   (void)src; (void)stride; (void)rows; (void)len;
++}
++
++void
++rwa_copy_box_guard(const void *src, long stride, unsigned x, unsigned y, unsigned w, unsigned h)
++{
++   (void)src; (void)stride; (void)x; (void)y; (void)w; (void)h;
++}
++
++void
++rwa_copy_record(const void *res, const void *buf, const void *src, unsigned level, unsigned box_y,
++                unsigned rows, unsigned len)
++{
++   (void)res; (void)buf; (void)src; (void)level; (void)box_y; (void)rows; (void)len;
++}
++
++void
++rwa_dst_parts(const void *res, const void *bo, const void *bo_map, uint64_t offset)
++{
++   (void)res; (void)bo; (void)bo_map; (void)offset;
++}
++
++void
++rwa_map_parts(const void *res, const void *bo, const void *bo_map, uint64_t offset, unsigned rows,
++              unsigned len)
++{
++   (void)res; (void)bo; (void)bo_map; (void)offset; (void)rows; (void)len;
++}
++
++void
++rwa_map_guard(const void *map, const void *transfer, unsigned is_helper, const void *ptr,
++              const void *staging)
++{
++   (void)map; (void)transfer; (void)is_helper; (void)ptr; (void)staging;
++}
++
++void
++rwa_map_unsync_guard(const void *res, const void *bo, const void *bo_map, uint64_t offset,
++                     uint64_t bo_size, unsigned level, unsigned box_y, uint64_t bo_src)
++{
++   (void)res; (void)bo; (void)bo_map; (void)offset; (void)bo_size; (void)level; (void)box_y; (void)bo_src;
++}
++
++void
++rwa_map_anomaly(const void *res, const void *bo, const void *bo_map, uint64_t offset,
++                uint64_t bo_size, unsigned level, unsigned box_y)
++{
++   (void)res; (void)bo; (void)bo_map; (void)offset; (void)bo_size; (void)level; (void)box_y;
++}
++
++void
++rwa_staging_guard(const void *staging_res, const void *bo, const void *bo_map, uint64_t bo_size,
++                  const void *layout_resource)
++{
++   (void)staging_res; (void)bo; (void)bo_map; (void)bo_size; (void)layout_resource;
++}
++
++void
++rwa_subdata_guard(const void *data, const void *transfer, unsigned level, unsigned stride, unsigned w,
++                  unsigned h)
++{
++   (void)data; (void)transfer; (void)level; (void)stride; (void)w; (void)h;
++}
++
++void
++rwa_subdata_caller(const void *data, const void *ret, const void *self, const void *transfer)
++{
++   (void)data; (void)ret; (void)self; (void)transfer;
++}

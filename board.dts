@@ -200,7 +200,7 @@
 		cpus = <8>;
 		bootargs = "backlight=2", "launchd_unsecure_cache=1", "touchscreen=1", "synaptics_v1=1", "buttons=1", "bt=2",
 			"bt_retry=2", "pcie_step=15", "wifi_lx=2", "wifi_station=1", "adsp=1", "sound=4", "haptic=4", "torch=3", "adreno8=23", "adreno8_keep=1",
-			"adreno8_secure_preflight=4", "adreno8_speed=3", "bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
+			"adreno8_secure_preflight=4", "adreno8_speed=3", "metal=1", "poster_collections=1", "arcturus_hud=0", "bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
 		                 // (touchscreen=1); the touch controller speaks TouchComm version 1 as the
 		                 // S3910 frames it (the third patch of kernel/series); the keys are read and
 		                 // posted (buttons=1); Bluetooth's controller is powered, identified, given its
@@ -219,7 +219,16 @@
 		                 // is the flashlight (torch=3: Control Center's button through /dev/darwin-torch); the Adreno 830 is
 		                 // woken through all of its steps and kept for the system to draw with (adreno8=23 adreno8_keep=1), the
 		                 // secure preflight in its fourth mode and the speed following the SoC's temperature (adreno8_speed=3;
-		                 // thermal { }: a run that brought the GPU up needs the loader's cold reset before the next);
+		                 // thermal { }: a run that brought the GPU up needs the loader's cold reset before the next); and the
+		                 // graphics accelerator names the Metal plug-in from the start (metal=1): K90's Metal driver over
+		                 // the AIR library, the small image's /darwin/lib/DarwinMetal.bundle (tools/ios-build.sh's metal
+		                 // step), draws the screen with the GPU -- CoreAnimation and every program that asks Metal for a
+		                 // device --, where without it CoreAnimation keeps its software renderer; the poster of the
+		                 // first wallpaper is the collections poster with the Stripe wallpaper, which CoreAnimation
+		                 // draws (poster_collections=1: with metal=1 the kernel tree's poster library otherwise leaves
+		                 // it to iOS 27's Mercury 3D poster, whose extension draws with Metal -- black here); and the
+		                 // Arcturus shader cache's sheet stays off the lock screen (arcturus_hud=0: it is the kernel
+		                 // tree's, for the A6xx's engine, which is not this GPU's);
 		                 // iOS's launchd takes
 		                 // its jobs from the cache the system image carries without the .sig and AMFI
 		                 // (its boot task launchd_cache_loader: without the argument it aborts, "Unable

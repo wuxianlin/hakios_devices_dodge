@@ -29,3 +29,7 @@ fw-wifi/network
 fw-modem/rmtfs
 *.map
 .hakios-sha256.json
+
+# what the Metal library's build makes (gpu/air/tools/mk-mesa-air-linux.sh): Mesa's tarball, its tree patched, the
+# cross build's directory and its private venv; libdarwin-air.dylib and air_run are copied out of it (tools/ios-build.sh)
+/gpu/air/build/

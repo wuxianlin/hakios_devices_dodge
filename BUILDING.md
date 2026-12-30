@@ -125,12 +125,13 @@ loader` from `./bench`. The kernel's drivers say what they find on the screen (t
 
 What a boot of iOS is made of is in the kernel repository's own tools (`darwin/tools/`, `darwin/userland/`; its
 `Documentation/darwin26-boot.md` has the order and what each step is for).  `tools/ios-build.sh` runs them in the
-container (`docker/build.sh image`), in the order of its steps `unpack loader libraries fw small system`:
+container (`docker/build.sh image`), in the order of its steps `unpack loader libraries metal fw small system`:
 
 ```sh
 HAKIOS_IOS=DIR docker/run.sh     # the container with an IPSW unpacked elsewhere on this machine mounted as build/ios27 (DIR:
                                  # what darwin/tools/unpack.sh leaves); or the IPSW itself under build/ipsw/, which `unpack` takes
-docker/build.sh image            # every step; `docker/build.sh image small system`: some of them
+docker/build.sh image            # every step; `docker/build.sh image small system`: some of them (the small image's step
+                                 # wants what the metal step left in IOS/obj once: the Metal plug-in and its library)
 ```
 
 The small image carries the phone's firmware as `/fw` (`docker/build.sh image fw small` once the firmware is there: `fw-bt/`,
@@ -154,7 +155,19 @@ right (`darwin/tools/fips26.py`: the iPhone's pair of 27.2, read off this phone'
 kernel inserts into a few of Darwin's processes (`darwin/userland/inj26.sh`); `root26-darwin.apfs`, the small image,
 `/darwin` of the boot: init, stage0, those libraries (`darwin/userland/root26-darwin.sh`); `jobs26`, the launchd jobs; and
 `system.apfs`, the root file system: the files of the IPSW as `darwin/tools/mkimage26.py --prune` keeps them, with
-`RAM_APPS=0` (the user apps that merely take space left out too: one download carries 4 GiB - 1) -- 4.2 GB.
+`RAM_APPS=0` (the user apps that merely take space left out too: one download carries 4 GiB - 1) and `METAL=1` (the Metal libraries
+that what draws with the Adreno 830 asks for: 4290 MB, 5 MB under the limit -- `METAL=0` leaves them out again).
+
+The `metal` step is what draws with the Adreno 830 (the kernel side is the eleventh and the twelfth patches of `kernel/series`:
+the GPU's driver, and the GPU's service as K90's driver asks of it): K90's Metal driver over the AIR library (`gpu/`).  It fetches Mesa 26.2.5 from archive.mesa3d.org, patches it and cross-builds it on Linux (LLVM's clang and
+`ld64.lld` of `/usr/lib/llvm-20`, the iPhoneOS 16.5 SDK of theos, a private venv's meson: all in the container) into
+`libdarwin-air.dylib`, three minutes on every processor; a patch set that changed rebuilds it, and what it makes is under
+`gpu/air/build/`, never committed.  Then the plug-in (`gpu/metal.sh`), and both land in `IOS/obj/` as the other libraries do, for the
+small image's step, which puts them in as `/darwin/lib/DarwinMetal.bundle` and `/darwin/lib/libdarwin-air.dylib` with the two
+cache directories of theirs in the template of `/private/var` (`METAL_PLUGIN=air`: `tools/ios-build.sh` sets it for this board).
+The system image has linked `/System/Library/Extensions/DarwinMetal.bundle` to `/darwin/lib/DarwinMetal.bundle` since it was
+first made, so it is not made again for the plug-in; it is made again for the Metal libraries (`docker/build.sh image system`,
+five minutes).
 
 The loader is built here once more with the identity of the IPSW's own device tree (`IOS/DeviceTree.bin`: an iPhone12,1,
 for 27.2's 24B119), which Darwin 27.2 needs ([the kernel repository's `images.md`](https://github.com/oosexgang/hakios-xnu-kernel/blob/darwin/Documentation/images.md),
@@ -218,7 +231,9 @@ AUTHENTICATED THE IMAGE AND LET THE AUDIO DSP OUT OF RESET`, `adsp: THE AUDIO DS
 plays: the amplifiers are started`, `speaker: THE AMPLIFIER 0x35, slot 1 RUNS`, `sound: the feeder stops` (`keep_words=adsp,sound,speaker`); and the motor, `haptic: the driver and boost converter are configured`,
 `haptic: THE MOTOR PLAYS WHAT IOS PLAYS`, `haptic: tap 1:` (`keep_words=haptic`); and the GPU, `adreno8: 3: THE CX HALF IS UP`,
 `adreno8: 11: GMU firmware started`, `adreno8: 12: THE GMU'S MESSAGE QUEUES ARE UP`, `adreno8: 13: THE FIRMWARE HAS ITS ORDERS`, `adreno8: 22: completed`,
-`adreno8: DarwinGPU registered with A830 BOs and standard HWSCHED submission` (`keep_words=adreno8`); with
+`adreno8: DarwinGPU registered with A830 BOs and standard HWSCHED submission` (`keep_words=adreno8`), and what draws with it --
+`DarwinGPU client opened`, `render pipelines: 1 built`, `targetDeviceArchitecture answers` (`keep_words=DarwinGPU,annibalemetal`:
+K90's driver prints a heartbeat a second for each program that draws, so the ring is the last seconds of the run); with
 `adsp=1` the DSP's steps go to the kernel's own log alone and the loader's has the few lines that say how it went -- `adsp_loud=1` has the
 steps in the loader's too, as the runs that brought it up had).  `launchd_unsecure_cache=1` (in `boot { }` of `board.dts`) is
 what lets launchd take the jobs of the system image without Apple's signature and AMFI: without it its boot task

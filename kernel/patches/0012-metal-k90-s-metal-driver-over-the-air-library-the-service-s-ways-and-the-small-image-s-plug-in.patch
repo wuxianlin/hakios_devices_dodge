@@ -1,0 +1,332 @@
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -50,7 +50,7 @@ gpuRefusalSaid(void)
+ 
+ 	return OSIncrementAtomic((volatile SInt32 *) &said) < 64;
+ }
+-#define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
++#define GPU_STALL_MS            30000           /* the timestamp the GPU retired last has stood still this long, seen at the end of waits that came to nothing: it has stopped answering (gpuWait, where the driver says which it retired: darwin_gpu_retired) */
+ #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
+ 
+ IOLock * gGPULock;                       /* around everything that is the GPU's (darwin_gpu_...) */
+@@ -58,6 +58,14 @@ bool gGPUReported;
+ bool gGPUCached;                         /* boot-arg gpu_cached=1 */
+ uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
+ static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
++/*
++ * Boot-arg gpu_host_off=1: kDarwinHost is refused (kIOReturnNotReady), so the library copies the program's memory into a
++ * buffer of the GPU's own, as it does where no kernel takes it.  An experiment of the port on the common kernel's tree
++ * (the OnePlus 13, 2026-11-26): with K90's library some app icons came out as plain squares of one colour -- their glyph, drawn
++ * by SpringBoard into a one-channel mask (format 10) that is the program's own memory, was not there -- and this says whether
++ * the no-copy way of that mask is where it is lost.
++ */
++static TUNABLE(uint32_t, gGPUHostOff, "gpu_host_off", 0);
+ static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
+ 
+ struct gpu_stat gGPUStat;
+@@ -196,6 +204,26 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
+ 	 * wait has failed, and says so: the submission did not finish.
+ 	 */
+ 	if (milliseconds >= 1000 && !gGPUReported) {
++		uint32_t retired;
++
++		if (darwin_gpu_retired(&retired)) {
++			/* (the driver says which submission the GPU retired last: a submission may run for seconds, and only a timestamp that
++			 * stood still for GPU_STALL_MS across the waits that came to nothing says it has stopped.  K90's rule, as the port on
++			 * the common kernel's tree brought it for the Adreno 830's driver) */
++			static uint32_t stalledAt;         /* the timestamp at the end of the last such wait */
++			static uint64_t stalledSince;      /* ... and when the first wait that saw it began */
++			uint64_t stalled;
++
++			if (stalledSince == 0 || retired != stalledAt) {
++				stalledAt = retired;
++				stalledSince = began;
++			}
++			absolutetime_to_nanoseconds(mach_absolute_time() - stalledSince, &stalled);
++			if (stalled < (uint64_t) GPU_STALL_MS * NSEC_PER_MSEC) {
++				return false;
++			}
++			stalledSince = 0;                  /* (counted again from the next such wait, whatever a recovery does) */
++		}
+ 		gpuStopped("no answer");
+ 	}
+ 	return false;
+@@ -852,7 +880,24 @@ DarwinGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+ 		}
+ 	}
+ 	if (busy && fLeftCount == fLeftRoom) {
+-		busy = !gpuWait(b->fence, 1000);        /* (nowhere to keep it: this one is waited for) */
++		/*
++		 * Nowhere to keep it: waited for, in waits of GPU_PATIENCE_MS for as long as the GPU is answering -- not one wait of a
++		 * second, after which the memory stayed the GPU's for good: wired pages, a place in its address space and a surface
++		 * never given back, for a buffer the core had merely not come to yet.  gpuWait() lets go of the lock, so a reap() of this
++		 * client's in the meantime may make room, and this ends there too.  A wait that runs out says only that the submission is
++		 * not done; the core is said to have stopped by gpuWait()'s rule, and this ends with that.
++		 */
++		static uint32_t told;
++		uint64_t waited = mach_absolute_time(), ns;
++
++		do {
++			busy = !gpuWait(b->fence, GPU_PATIENCE_MS);
++		} while (busy && fLeftCount == fLeftRoom && !gGPUReported && darwin_gpu_ready());
++		absolutetime_to_nanoseconds(mach_absolute_time() - waited, &ns);
++		if (told++ < 8) {
++			IOLog("DarwinGPU: %u buffers given back wait for the GPU; one more waited %llu ms for submission %u: %s\n", fLeftRoom,
++			    ns / NSEC_PER_MSEC, b->fence, busy ? "not done" : "done");
++		}
+ 	}
+ 	if (busy && fLeftCount < fLeftRoom) {
+ 		struct gpu_left * left = &fLeft[fLeftCount++];
+@@ -1179,7 +1224,7 @@ DarwinGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_
+ }
+ 
+ IOReturn
+-DarwinGPUUserClient::gemNew(struct msm_gem_new * request)
++DarwinGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova)
+ {
+ 	uint64_t size = round_page_64(request->size), began = mach_absolute_time();
+ 	struct gpu_buffer * b;
+@@ -1224,6 +1269,9 @@ DarwinGPUUserClient::gemNew(struct msm_gem_new * request)
+ 			fBufferCount++;
+ 			fBufferBytes += size;
+ 			request->handle = h + 1;
++			if (iova != NULL) {
++				*iova = b->address;       /* (what MSM_INFO_GET_IOVA says for the handle) */
++			}
+ 			found->memory = NULL;
+ 			fKeptBytes -= size;
+ 			gGPUStat.given_again++;
+@@ -1255,6 +1303,9 @@ DarwinGPUUserClient::gemNew(struct msm_gem_new * request)
+ 				fBufferCount++;
+ 				fBufferBytes += size;
+ 				request->handle = h + 1;
++				if (iova != NULL) {
++					*iova = b->address;   /* (what MSM_INFO_GET_IOVA says for the handle) */
++				}
+ 				s->memory = NULL;
+ 				s->size = 0;
+ 				gSpareBytes -= size;
+@@ -1289,6 +1340,9 @@ DarwinGPUUserClient::gemNew(struct msm_gem_new * request)
+ 	if (b != NULL) {
+ 		b->memory = memory;
+ 		b->kernel = NULL;               /* (no kernel mapping is kept: gpu_cached=1 and gpu_keep=2 have nothing to clear) */
++		if (iova != NULL) {
++			*iova = b->address;           /* (what MSM_INFO_GET_IOVA says for the handle) */
++		}
+ 		gGPUStat.made++;
+ 		gGPUStat.making += mach_absolute_time() - began;
+ 		spareAsked(size, true);
+@@ -1310,6 +1364,9 @@ DarwinGPUUserClient::hostBuffer(struct darwin_host * request)
+ 	IOMemoryDescriptor * memory;
+ 	IOReturn ret;
+ 
++	if (gGPUHostOff) {
++		return kIOReturnNotReady;          /* (gpu_host_off=1: copied by the library, into a buffer of the GPU's own) */
++	}
+ 	/*
+ 	 * (the size before it is rounded: bytes within 4095 of 2^64 round to a size of 0, which passed, and the GPU address
+ 	 * given for it was given again to the next buffer)
+@@ -1690,6 +1747,7 @@ DarwinGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	union {
+ 		struct msm_param param;
+ 		struct msm_gem_new gemNew;
++		struct darwin_gem_new gemNewAddress;       /* (kMsmGemNew in 24 bytes: the request, then the address back) */
+ 		struct msm_gem_info gemInfo;
+ 		struct msm_gem_cpu_prep cpuPrep;
+ 		struct msm_gem_submit submit;
+@@ -1733,7 +1791,7 @@ DarwinGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	case kMsmSubmitQueueClose:
+ 		break;
+ 	case kMsmGemNew:
+-		ret = gemNew(&r.gemNew);
++		ret = gemNew(&r.gemNew, size == sizeof(r.gemNewAddress) ? &r.gemNewAddress.iova : NULL);
+ 		break;
+ 	case kMsmGemInfo:
+ 		ret = gemInfo(&r.gemInfo);
+diff --git a/drivers/iokit/BoardGPU.h b/drivers/iokit/BoardGPU.h
+--- a/drivers/iokit/BoardGPU.h
++++ b/drivers/iokit/BoardGPU.h
+@@ -129,7 +129,7 @@ class DarwinGPUUserClient : public IOUserClient
+ 	IOReturn userBuffer(struct darwin_user_memory * request);
+ 	void dropKept(struct gpu_kept * k);
+ 	void reap(void);
+-	IOReturn gemNew(struct msm_gem_new * request);
++	IOReturn gemNew(struct msm_gem_new * request, uint64_t * iova = NULL);      /* iova: the address is wanted back too */
+ 	IOReturn surfaceBuffer(struct darwin_surface * request);
+ 	IOReturn clientSurfaceBuffer(MiniIOSurface * s, struct darwin_surface * request, uint64_t began);
+ 	IOReturn gemInfo(struct msm_gem_info * request);
+@@ -162,10 +162,22 @@ public:
+ #define GPU_BUFFER_HOST         0x40000000u     /* in gpu_buffer.flags: a kDarwinHost buffer (never kept for another) */
+ 
+ #define GPU_SUBMIT_CMDS         128
++
++/*
++ * The same request in 24 bytes, to have the buffer's address in the GPU's space back at once (what MSM_INFO_GET_IOVA says):
++ * K90's library's msm_bo_new asks so, and without it asks GEM_INFO for the address, a round trip more for every buffer made.
++ * The request is the first 16 bytes; the address comes back in the last 8.  A 16-byte request is answered as it always was.
++ */
++struct darwin_gem_new {
++	struct msm_gem_new              request;
++	uint64_t                        iova;           /* back: the buffer's address in the GPU's space */
++};
+ #define GPU_IB_WORDS_MOST       0xfffffu        /* CP_INDIRECT_BUFFER's size field: 20 bits */
+ 
+ #define GPU_SUBMIT_BOS          8192
+ #define GPU_SHOWN_WAIT_MS       30              /* a submission waits for the display's copy of its surface this long at most */
++#define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit (was BoardGPU.cpp's: the
++                                                 * submissions' file asks with it now too, for room in the driver's queue) */
+ #define GPU_SUBMIT_BO_TRACK     0x8000u         /* a submission's buffer flag (Turnip's darwin transport): named for the surface's
+                                                  * "drawn" mark only, not to be pushed out of the cache here (the plugin does) */
+ 
+diff --git a/drivers/iokit/BoardGPUSubmit.cpp b/drivers/iokit/BoardGPUSubmit.cpp
+--- a/drivers/iokit/BoardGPUSubmit.cpp
++++ b/drivers/iokit/BoardGPUSubmit.cpp
+@@ -17,9 +17,18 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
+ 	uint64_t addresses[GPU_SUBMIT_CMDS];
+ 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
+ 	uint64_t began, nanos, again;
++	uint32_t most = darwin_gpu_submit_cmds();   /* the command buffers a submission may have: the driver's most, where it says */
+ 	IOReturn ret = kIOReturnBadArgument;
+ 
+-	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
++	/*
++	 * (never more than the service's own arrays hold.  More than the driver takes is refused here, before anything is done for
++	 * the request: given to a driver that cannot take them, what would come back is 0 -- the ring's being full, and the GPU
++	 * reported and closed for the run -- not the request's being refused.)
++	 */
++	if (most == 0 || most > GPU_SUBMIT_CMDS) {
++		most = GPU_SUBMIT_CMDS;
++	}
++	if (request->nr_cmds == 0 || request->nr_cmds > most || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
+ 		if (gpuRefusalSaid()) {
+ 			IOLog("DarwinGPU: a submission of %u command buffers in %u buffers: not taken\n", request->nr_cmds, request->nr_bos);
+ 		}
+@@ -72,6 +81,20 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
+ 		gGPUFairWaits++;
+ 		gGPUFairWaited += mach_absolute_time() - waited;
+ 	}
++	/*
++	 * Room in the driver's queue, where it says how many submissions may be outstanding at once (darwin_gpu_depth): with that
++	 * many outstanding the oldest retires first, and a driver asked for one more would wait for that itself -- under this lock,
++	 * with every other client's request and the display's driver's wait for a surface behind it.  So the oldest is waited for
++	 * here first, by gpuWait(), which lets go of the lock meanwhile: in waits of GPU_PATIENCE_MS, for as long as the core
++	 * answers (a submission may run for seconds; gpuWait() says when it has stopped, and this ends with that).  Another client
++	 * may take the room there was while the lock is let go, so it is asked for again after every wait, and the last answer is
++	 * with the lock held: nothing more reaches the driver before this submission does.  A driver that does not say (0) is asked
++	 * for none, and its own wait is what it was.
++	 */
++	for (uint32_t depth = darwin_gpu_depth(), last; depth != 0 && !gGPUReported && darwin_gpu_ready() &&
++	    (last = darwin_gpu_last()) >= depth && !darwin_gpu_done(last - depth + 1);) {
++		(void)gpuWait(last - depth + 1, GPU_PATIENCE_MS);
++	}
+ 	/*
+ 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
+ 	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to
+diff --git a/darwin/userland/root26-darwin.sh b/darwin/userland/root26-darwin.sh
+--- a/darwin/userland/root26-darwin.sh
++++ b/darwin/userland/root26-darwin.sh
+@@ -274,21 +274,44 @@ fi
+ mkdir -p "$T/lib/DarwinAudio.driver"
+ cp "$OBJ/DarwinAudio" "$T/lib/DarwinAudio.driver/DarwinAudio"
+ cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/DarwinAudio.driver/Info.plist"
+-# Arcturus Engine plug-in (darwin/userland/arcturus.sh): installed as /darwin/lib/ArcturusEngine.bundle, with
+-# DarwinMetal.bundle symlinked to it so flashed system images (/System/Library/Extensions/DarwinMetal.bundle)
+-# resolve directly to ArcturusEngine.
+-if [ -f "$OBJ/ArcturusEngine" ]; then
+-	mkdir -p "$T/lib/ArcturusEngine.bundle"
+-	cp "$OBJ/ArcturusEngine" "$T/lib/ArcturusEngine.bundle/ArcturusEngine"
+-	cp "$IOS_REPO/graphics/arcturus/runtime/ArcturusEngine.plist" "$T/lib/ArcturusEngine.bundle/Info.plist"
+-	ln -sfn ArcturusEngine.bundle "$T/lib/DarwinMetal.bundle"
+-	echo "  Arcturus Engine: lib/ArcturusEngine.bundle (DarwinMetal.bundle -> ArcturusEngine.bundle)"
+-elif [ -f "$OBJ/DarwinMetal" ]; then
++# The Metal plug-in (boot-arg metal=1: drivers/iokit/MiniIOAccelerator.cpp names it), by METAL_PLUGIN:
++#   arcturus  (the default) this tree's engine, for the A6xx family (darwin/userland/arcturus.sh): installed as
++#             /darwin/lib/ArcturusEngine.bundle, with DarwinMetal.bundle symlinked to it so flashed system images
++#             (/System/Library/Extensions/DarwinMetal.bundle) resolve directly to ArcturusEngine.
++#   air       K90's Metal driver over the AIR library (Mesa's freedreno: the Adreno 830's), a device repository's own, built
++#             into $OBJ as the other libraries are: $OBJ/DarwinMetal, $OBJ/DarwinMetal.plist and libdarwin-air.dylib (of
++#             /darwin/lib by its name, which the driver dlopens).  Its classes are DarwinMetal*, as the kernel names them.
++case ${METAL_PLUGIN:-arcturus} in
++arcturus)
++	if [ -f "$OBJ/ArcturusEngine" ]; then
++		mkdir -p "$T/lib/ArcturusEngine.bundle"
++		cp "$OBJ/ArcturusEngine" "$T/lib/ArcturusEngine.bundle/ArcturusEngine"
++		cp "$IOS_REPO/graphics/arcturus/runtime/ArcturusEngine.plist" "$T/lib/ArcturusEngine.bundle/Info.plist"
++		ln -sfn ArcturusEngine.bundle "$T/lib/DarwinMetal.bundle"
++		echo "  Arcturus Engine: lib/ArcturusEngine.bundle (DarwinMetal.bundle -> ArcturusEngine.bundle)"
++	elif [ -f "$OBJ/DarwinMetal" ]; then
++		mkdir -p "$T/lib/DarwinMetal.bundle"
++		cp "$OBJ/DarwinMetal" "$T/lib/DarwinMetal.bundle/DarwinMetal"
++		cp "$IOS_REPO/graphics/arcturus/runtime/ArcturusEngine.plist" "$T/lib/DarwinMetal.bundle/Info.plist"
++		echo "  the Metal plug-in: lib/DarwinMetal.bundle"
++	fi
++	;;
++air)
++	if [ ! -f "$OBJ/DarwinMetal" ] || [ ! -f "$OBJ/DarwinMetal.plist" ] || [ ! -f "$OBJ/libdarwin-air.dylib" ]; then
++		echo "root26-darwin.sh: METAL_PLUGIN=air, and $OBJ has not DarwinMetal with its plist and libdarwin-air.dylib" >&2
++		exit 1
++	fi
+ 	mkdir -p "$T/lib/DarwinMetal.bundle"
+ 	cp "$OBJ/DarwinMetal" "$T/lib/DarwinMetal.bundle/DarwinMetal"
+-	cp "$IOS_REPO/graphics/arcturus/runtime/ArcturusEngine.plist" "$T/lib/DarwinMetal.bundle/Info.plist"
+-	echo "  the Metal plug-in: lib/DarwinMetal.bundle"
+-fi
++	cp "$OBJ/DarwinMetal.plist" "$T/lib/DarwinMetal.bundle/Info.plist"
++	echo "  the Metal plug-in: lib/DarwinMetal.bundle (K90's driver over the AIR library)"
++	# The caches of the driver and the library -- the library's ir3 disk cache (built with its shader cache on) and the
++	# driver's own AIR cache --, in the template of /private/var: /private/var is new at every boot, and the two directories
++	# have to be there, 0777, before a program that is not root loads the library (each makes its own when it is root).
++	printf 'd\t777\t0\t0\t/private/var/db/annibale-aircache\nd\t777\t0\t0\t/private/var/db/annibale-ir3cache\n' >> "$T/etc/var.skel"
++	;;
++*) echo "root26-darwin.sh: METAL_PLUGIN is arcturus or air" >&2; exit 2 ;;
++esac
+ 
+ # mkjobs.py looks for the cryptexes beside the root filesystem, as ios165/ has them
+ S=$IOS/jobsrc
+@@ -406,25 +429,6 @@ APPSTORED_PY
+ 	# the walk that fills var.skel happens earlier in this script, so this one is listed by hand
+ 	printf 'f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.appstored.plist\t/var/mobile/Library/Preferences/com.apple.appstored.plist\n' >> $T/etc/var.skel
+ fi
+-# The Wi-Fi driver's link (a radio the kernel brings up on PCIe: drivers/net/pcie.c, the board's "wifi-wcn7850") comes up about
+-# half a minute after configd starts, and on iOS InterfaceNamer gives an interface that appears after the first boot of a data
+-# volume a network service -- DHCP, the routers, the name servers -- only when its control preference has ConfigureNewInterfaces
+-# (configd's Plugins/InterfaceNamer/ifnamer.c).  Without it the network is joined, wifid waits for it to become routable, and
+-# nothing is ever sent through it: "net: en0 so far 0 frames sent".  K90's package puts the same file into its data volume; here
+-# the template of /private/var puts it in before configd starts, from the small image's fw/, on a board whose radio it is.
+-if [ -d "$T/fw" ] && [ -n "$BOARD" ] && grep -q wifi-wcn7850 "$IOS_REPO/arch/arm64/boot/dts/$BOARD/board.dts"; then
+-	cat > "$T/fw/com.apple.InterfaceNamer.control.plist" <<'EOF'
+-<?xml version="1.0" encoding="UTF-8"?>
+-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+-<plist version="1.0">
+-<dict>
+-	<key>ConfigureNewInterfaces</key>
+-	<true/>
+-</dict>
+-</plist>
+-EOF
+-	printf 'd\t755\t0\t0\t/private/var/preferences/SystemConfiguration\nf\t644\t0\t0\t/private/var/preferences/SystemConfiguration/com.apple.InterfaceNamer.control.plist\t/fw/com.apple.InterfaceNamer.control.plist\n' >> $T/etc/var.skel
+-fi
+ 
+ # The persona manifest. usermanagerd reads /private/var/keybags/persona.kb as it starts and aborts without
+ # it ("Daemon failed to load persona manifest."), and every daemon that asks it for the user's personas
+diff --git a/Documentation/boot-args.md b/Documentation/boot-args.md
+--- a/Documentation/boot-args.md
++++ b/Documentation/boot-args.md
+@@ -2,7 +2,7 @@
+ 
+ <!-- GENERATED by tools/bootargs.py from kernel/overlay and kernel/patches: do not edit. `make docs` rewrites it. -->
+ 
+-Every boot argument the kernel reads: 423 of them, by the file that reads them. The text is the comment
++Every boot argument the kernel reads: 424 of them, by the file that reads them. The text is the comment
+ beside the code, so the file named in each heading has the full explanation: ours by its path in this repository,
+ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in their release, where a patch of
+ `kernel/patches/` changes it.
+@@ -189,6 +189,7 @@ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in t
+ | `gpu_cached` | freedreno; boot-arg gpu_cached=1 makes them ordinary memory, pushed out of the cache whenever the GPU is given something to do: see submit()). |
+ | `gpu_client_snapshot` | gpu_client_snapshot, default 1) The pixels as they are now, copied into memory of the GPU's own, rather than the program's pages themselves: iconservicesagent hands the window server an icon made around its own memory and then draws the next picture -- a label -- into that same memory, and the icons… |
+ | `gpu_fair_ms` | gpu_fair_ms=N: the GPU has one ring and no preemption, so a program that hands it frame after frame (the wallpaper's 40-55 ms ones, widgets) has the window server's frames wait behind all of them. |
++| `gpu_host_off` | gpu_host_off=1: kDarwinHost is refused (kIOReturnNotReady), so the library copies the program's memory into a buffer of the GPU's own, as it does where no kernel takes it. |
+ | `gpu_keep` | gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again |
+ | `gpu_spare` | — |
+ | `touch_lat` | touch_lat=1: a line for every wait of a program's for the GPU that took a millisecond or more ("tl: f KIND US at US"), for telling apart what holds a frame up (tools/frames.py). |

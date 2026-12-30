@@ -17,6 +17,9 @@
 #                  memory once and the kernel mounts as its root file system (/dev/md0: mkimage26.py --prune, 4.2 GB);
 #                  flash is the system volume as it is, for a phone that keeps it on its own storage (mkimage26.py
 #                  --whole --flash), with darwin-write.py to put it there
+#   METAL=0         leaves the Metal libraries out of the system image again (they are in by default: what draws the screen
+#                  with the Adreno 830 asks for them; mkimage26.py's METAL=1)
+#   JOBS=N          the Metal library's build: ninja's -j (default: every processor of the container's)
 #   FIPS_STORED=HEX FIPS_COMPUTED=HEX
 #                  corecrypto's FIPS self test over the cache as pacstrip rewrote it (darwin/tools/fips26.py): the iPhone's
 #                  cache of 27.2 (24B119, the files here) is the default, read off this phone's first boot; the tool's own
@@ -33,10 +36,17 @@
 #   libraries      darwin/userland/inj26.sh: the libraries the kernel inserts into processes
 #   fw             the phone's firmware as the small image's /fw: the files of the fw-*/ directories whose drivers are on
 #                  (FW; default fw-bt), laid flat into firmware/dodge/fw/, which root26-darwin.sh copies into /fw
-#   small          darwin/userland/root26-darwin.sh: IOS/root26-darwin.apfs (/darwin), with jobs26 for the system image
-#   system         darwin/tools/mkimage26.py: IOS/system.apfs, the root file system of the boot
+#   metal           what draws with the Adreno 830: K90's Metal driver over the AIR library (gpu/), into IOS/obj as the
+#                  other libraries are -- libdarwin-air.dylib, Mesa 26.2.5 with K90's patches of it built by LLVM's clang and
+#                  ld64.lld against the iPhoneOS 16.5 SDK (gpu/air/tools/mk-mesa-air-linux.sh; gpu/air/build, never
+#                  committed; the tarball from archive.mesa3d.org when it is not there), and DarwinMetal, the plug-in
+#                  (gpu/metal.sh), with its plist
+#   small          darwin/userland/root26-darwin.sh: IOS/root26-darwin.apfs (/darwin), with jobs26 for the system image;
+#                  METAL_PLUGIN=air: K90's driver is the Metal plug-in of this board (the Arcturus Engine drives the A6xx)
+#   system         darwin/tools/mkimage26.py: IOS/system.apfs, the root file system of the boot, with the Metal libraries
+#                  (METAL=1; the image is to stay under 4 GiB - 1)
 #
-#   tools/ios-build.sh                 every step: unpack loader libraries fw small system
+#   tools/ios-build.sh                 every step: unpack loader libraries metal fw small system
 set -eo pipefail
 REPO=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd -P)
 BOARD=dodge
@@ -105,6 +115,21 @@ PY
 		echo "== libraries"
 		(cd "$TREE" && IOS="$IOS" bash darwin/userland/inj26.sh)
 		;;
+	metal)
+		# K90's Metal driver over the AIR library (gpu/metal.sh, gpu/air/tools/mk-mesa-air-linux.sh): what draws with the
+		# Adreno 830, for boot-arg metal=1 and METAL_PLUGIN=air (the small image).  The library first: Mesa, patched and
+		# cross-built on Linux (the tarball fetched when gpu/air/build has not got it; a patch set that changed rebuilds
+		# it), then the plug-in, which is compiled against the driver's own AIR sources' contract (air/tools/mesa/air/
+		# air_metal.h) -- the two must be a pair.  Both land in IOS/obj as the other libraries do (darwin/userland/env.sh's
+		# OBJ), and the small image's step takes them from there with all the *.dylib.  Run through docker/build.sh, whose
+		# environment (docker/env.sh: LC_ALL, the LLVM of /usr/lib/llvm-20 on the PATH, THEOS) the library's build takes.
+		echo "== metal: the AIR library ($(date '+%T'))"
+		(cd "$REPO" && JOBS="${JOBS:-$(nproc)}" gpu/air/tools/mk-mesa-air-linux.sh)
+		cp "$REPO/gpu/air/build/mesa-air-linux/out/libdarwin-air.dylib" "$IOS/obj/"
+		cp "$REPO/gpu/air/build/mesa-air-linux/out/air_run" "$IOS/obj/" 2> /dev/null || true
+		echo "== metal: the plug-in"
+		(cd "$REPO" && TREE="$TREE" bash gpu/metal.sh)
+		;;
 	fw)
 		# the phone's firmware as the small image's /fw, where the drivers of this branch look for it: every file of the fw-*/
 		# directories whose drivers are on (FW, space separated), laid flat -- darwin/userland/root26-darwin.sh copies
@@ -132,8 +157,11 @@ PY
 		echo "== the phone's firmware for the small image: $(find "$TREE/firmware/$BOARD/fw" -type f | wc -l) files, from ${FW:-fw-bt fw-wifi/peach_v2 fw-gpu}$([ -f "$TREE/firmware/$BOARD/fw/network" ] && echo ', and the network')"
 		;;
 	small)
+		# (METAL_PLUGIN=air: this board's GPU is the Adreno 830, which K90's Metal driver over the AIR library draws with;
+		# this tree's Arcturus Engine drives the A6xx family.  The plug-in, its plist and the library are IOS/obj's, from
+		# the metal step.)
 		echo "== the small image"
-		(cd "$TREE" && IOS="$IOS" bash darwin/userland/root26-darwin.sh)
+		(cd "$TREE" && IOS="$IOS" METAL_PLUGIN=air bash darwin/userland/root26-darwin.sh)
 		;;
 	system)
 		echo "== the system image ($(date '+%T'))"
@@ -142,17 +170,19 @@ PY
 			# (the chosen files of the IPSW, for a phone that loads the image into its memory: ./bench ramdisk -- one
 			# fastboot download, so under 4 GiB - 1: RAM_APPS=0 leaves out the user apps that merely take space, as well)
 			# (AUDIO_FW: the audio DSP's image as /fw of the image -- mkimage26.py, where the modem's is put the same way)
+			# (METAL=1: the Metal libraries that what draws with the Adreno 830 asks for -- MPSImage's, RenderBox's, CoreImage's
+			# ci_stdlib and the small ones: without them their frameworks assert or crash, as with the A6xx's engine)
 			(cd "$TREE" && IOS="$IOS" RAM_APPS=0 LAUNCHDAEMONS="$IOS/jobs26" WORK="$IOS/image-tree-prune" AUDIO_FW="$REPO/fw-audio" \
-				python3 darwin/tools/mkimage26.py --prune "$IOS/system.apfs") ;;
+				METAL=${METAL:-1} python3 darwin/tools/mkimage26.py --prune "$IOS/system.apfs") ;;
 		flash)
 			# (the system volume as it is -- every language, font, sound and application -- for the phone's own storage:
 			# about twice the pruned one's; darwin-write.py puts it there)
 			(cd "$TREE" && IOS="$IOS" LAUNCHDAEMONS="$IOS/jobs26" WORK="$IOS/image-tree" AUDIO_FW="$REPO/fw-audio" \
-				python3 darwin/tools/mkimage26.py --whole --flash "$IOS/system.apfs") ;;
+				METAL=${METAL:-1} python3 darwin/tools/mkimage26.py --whole --flash "$IOS/system.apfs") ;;
 		*) echo "ios-build.sh: IMAGE is ram or flash" >&2; exit 2 ;;
 		esac
 		echo "== the system image: done ($(date '+%T'))"; ls -la "$IOS/system.apfs"
 		;;
-	*) echo "ios-build.sh: no such step: $step (unpack | loader | libraries | fw | small | system)" >&2; exit 2 ;;
+	*) echo "ios-build.sh: no such step: $step (unpack | loader | libraries | metal | fw | small | system)" >&2; exit 2 ;;
 	esac
 done

@@ -65,7 +65,7 @@ jobs:
           # leftovers, added by an "add all" (twice on 2026-12-29: a kernel tree of another layout under kernel/, 1028 files
           # and a 17 MB binary among them).  A new top-level entry, or a new kind under kernel/ or uefi/, is added here with
           # its commit -- and is added by path, never by "add all", in a working copy that changed branch.
-          if git ls-files | grep -v -E '^(\.github/|\.gitignore$|BUILDING\.md$|README\.md$|board\.dts$|build\.sh$|docker/|fw-(audio|bt|gpu|video|wifi)/|wifi/ath12k/(src/ath12k|lx12)/.+$|kernel/(BASE|README\.md|apply\.sh|series|patches/[^/]+\.patch|overlay/.+)$|pull-firmware\.sh$|soc\.dtsi$|tools/ios-build\.sh$|tools/mk-wifi-driver\.sh$|uefi/(BASE|SUBMODULES|README\.md|apply\.sh|build\.sh|export\.sh|pip-requirements\.txt|patches/[^/]+\.patch|overlay/.+)$)' | grep .; then
+          if git ls-files | grep -v -E '^(\.github/|\.gitignore$|BUILDING\.md$|README\.md$|board\.dts$|build\.sh$|docker/|fw-(audio|bt|gpu|video|wifi)/|wifi/ath12k/(src/ath12k|lx12)/.+$|kernel/(BASE|README\.md|apply\.sh|series|patches/[^/]+\.patch|overlay/.+)$|pull-firmware\.sh$|soc\.dtsi$|tools/ios-build\.sh$|tools/mk-wifi-driver\.sh$|uefi/(BASE|SUBMODULES|README\.md|apply\.sh|build\.sh|export\.sh|pip-requirements\.txt|patches/[^/]+\.patch|overlay/.+)$|gpu/(metal\.sh|air/.*|air-driver/.*)$)' | grep .; then
             echo "--- ^ not where the layout of this repository has a file (README.md, What is here)"
             exit 1
           fi
