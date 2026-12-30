@@ -1,0 +1,971 @@
+diff --git a/Documentation/drivers.md b/Documentation/drivers.md
+--- a/Documentation/drivers.md
++++ b/Documentation/drivers.md
+@@ -185,6 +185,7 @@ driver's work (`cancel_work_sync`) as before.
+ | `drivers/net/wifi.c`, `drivers/net/wifi_files.c`, `drivers/net/wifi_memory.c`, `drivers/net/wifi_log.c`, `drivers/net/wlfw.c` | A WCN6750 on the SoC's Wi-Fi DSP: firmware load, bring-up. | `wifi-wcn6750` / `wifi=1` | part; the DSP's memory, the radio's pins and its supplies' names are data (`wifi { }`) |
+ | `drivers/net/lx.c`, `drivers/soc/qmi.c`, `drivers/net/sta.c` | The kernel's side of the Linux Wi-Fi driver's object; QMI; the station boundary. | — | any |
+ | `drivers/net/apple80211.c` | Apple80211 requests of Darwin's Wi-Fi daemon, answered in the kernel; the link's quality (event 39, the 592-byte LQM of IO80211 27.2) every 2 s, from which wifid draws the status bar's bars. | — | any |
++| `drivers/net/pcie.c`, `drivers/net/pcie_wlfw.inc`, `drivers/net/wlfw_ath12k.h`, `drivers/net/mhi_host.c` | A radio on the SoC's first PCIe controller, brought up from nothing: the clock controller's votes and power domains, the always-on processor's PDC messages, the pins and the rails, the PHY, the link, the endpoint's windows, its memory behind a context of the SMMU's, its stream ID table and its interrupts, bus mastering on -- and its firmware booted over MHI, the QRTR over the link's channels given to the kernel as its router (for the QMI helpers), and what its driver asks of the kernel for the radio (its memory, its registers through the chip's windows, its own processor's wake: `lx_os_radio_read32()` and its kin). | `wifi-wcn7850` / `pcie_step=` | data: the controller's blocks and the clock controller's registers, where the device sees the radio's memory and the root complex's stream ID table, and how far the device is told its addresses reach (`pcie { }`, `clocks { }`), the radio's rails, pins, messages and image, board data and regulatory database (`wifi { }`) |
+ | `drivers/net/net.c` | `en0`, an Ethernet interface as far as Darwin can tell. | — | any |
+ | `drivers/modem/mpss.c`, `drivers/modem/rmtfs.c`, `drivers/modem/tqftp.c`, `drivers/soc/servreg.c`, `drivers/modem/ipa.c`, `drivers/modem/ipa_qmi.c`, `drivers/modem/ipa_firmware.c`, `drivers/modem/cellular.c`, `drivers/modem/dms.c`, `drivers/modem/uim.c`, `drivers/modem/wds.c`, `drivers/modem/nas.c`, `drivers/modem/cell.c` | The modem: started through TrustZone, its file systems served from the flash, the SIM and the network's registration, the IPA's data path. | `modem-sm7325` / `modem=1` | part |
+ | `drivers/modem/gnss.c`, `drivers/modem/loc.c` | The modem's GNSS receiver (QMI LOC): sessions, fixes, the position and time hints a first fix needs, XTRA (the predicted orbits `xtra_fetch` downloads), for gpsd's device (`components/location/gnss_device.cpp`). | `modem=1` | phone |
+diff --git a/Documentation/features.md b/Documentation/features.md
+--- a/Documentation/features.md
++++ b/Documentation/features.md
+@@ -23,6 +23,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
+ | `torch-pm8350c` | `spmi { }`: `channels` | `torch { }`: `flash`, `alarm` | `torch=1 looks; torch=3 is the light for Darwin` |
+ | `camera-sm7325` | `spmi { }`: `channels`; `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }`: `camera-stream`; `camera { }` | `camera { }`: `pmic-pins`, `pmic-reset`, `sensors` | `cam=N` |
+ | `wifi-wcn6750` | `rpmh { }`; `pins { }`; `spmi { }`; `ipc { }`; `smmu { }`: `wifi-stream` | `wifi { }`: `radio-model`, `dsp-memory`, `dsp-memory-size` | `wifi=1` |
++| `wifi-wcn7850` | `pins { }`; `clocks { }`; `rpmh { }`; `ipc { }`; `smmu { }`: `wifi-stream`; `pcie { }` | `wifi { }`: `radio-model`, `supplies` with `supply-mv`, `pins`, `endpoint`, `perst`, `clkreq`, `wake`, `sol`, `sw-ctrl-cx`, `sw-ctrl-function`, `pdc`, and for the firmware's boot: `firmware` with `firmware-fnv`, `phy-ucode`, `aux-ucode`, `trace-config` | `pcie_step=N looks; `wifi=1` the radio's driver |
+ | `mic-wcd938x` | `pins { }`; `lpass { }` | `mic { }`: `codec-reset` | `mic=N with adsp=1` |
+ | `display-scan` | `display { }`: `intf1`; `clocks { }`: `gcc-disp-ahb-cbcr`, `dispcc`, `dispcc-mdss-gdscr`, `dispcc-mdss-ahb-cbcr` | nothing | `fb_scan=1, the default` |
+ | `gpu-a660` | `adreno { }`; `clocks { }`: `gcc-disp-ahb-cbcr`; `rpmh { }` | `gpu { }`: `model`, `chip-id`, `firmware`, `gmem-kb`, `primitive-fifo`, `hang-cycles`, `speed-fuse`, `gaming-fuse`, `highest-bank-bit`, `gcc-debug-gpucc`, `speeds-khz`, `speed-levels`, `default-speed` | `gpu=1` |
+diff --git a/arch/arm64/boot/dts/_template/board.dts b/arch/arm64/boot/dts/_template/board.dts
+--- a/arch/arm64/boot/dts/_template/board.dts
++++ b/arch/arm64/boot/dts/_template/board.dts
+@@ -282,6 +282,26 @@
+ 		// board-data = "bdwlan.elf";   // optional: the file of the radio's board data that the phone's Android loads
+ 		//                              // (vendor/firmware or the modem partition: bdwlan*, bd_*.elf); board.bin if not said
+ 		// regdb = "regdb_oem.bin";    // optional: its regulatory database, likewise; regdb.bin if not said
++		// What the bring-up of a radio on PCIe needs (the feature "wifi-wcn7850", drivers/net/pcie.c).  With supply-mv, supplies are
++		// the rails the radio is switched on with, voted for in this order, and no longer the three that are only looked up:
++		// supply-mv = <1800 1200 876 876 1860 1312>; // each rail's voltage, matching supplies in order (as bluetooth { } has them)
++		// endpoint = <0x110e17cb>;    // what the endpoint's first configuration word must read: its device and its vendor
++		//                              // (the cnss node's supported-ids, and Qualcomm's 0x17cb)
++		// perst = <102>;              // the endpoint's reset (the PCIe node's perst-gpio): held low until the PHY is up
++		// clkreq = <103 0x01>;        // the controller's clock request pin (qcom,pcie-clkreq-pin), and its function for it
++		// firmware = "amss20.bin";     // booted over MHI (pcie_step=11, 12): the radio's image as fw/ of the small image has it (the
++		// firmware-fnv = <0x0000000000000000>; // ... directory fw-wifi/ holds it), its secondary boot loader in front; and the
++		//                                // FNV-1a of 64 bits of its bytes.  Neither: the firmware is not booted
++		// phy-ucode = "phy_ucode20.elf"; // optional, with aux-ucode and trace-config: the microcodes and the trace configuration
++		// aux-ucode = "aux_ucode20.elf"; // the firmware is told of before its driver comes (pcie_step=14).  None said: not told of
++		// trace-config = "qdss_trace_config_v2.cfg";
++		// wake = <104>;               // the controller's wake pin (wake-gpio): an input; nothing is read from it
++		// sol = <202 203>;            // the host's and the device's SOL pins (wlan-host-sol-gpio, wlan-dev-sol-gpio)
++		// sw-ctrl-cx = <19>;          // the coexistence sw-ctrl pin (qcom,wlan-sw-ctrl-gpio); the radio's own is pins' third
++		// sw-ctrl-function = <0x01>;  // the function the two sw-ctrl pins are set to (wcn_sw_ctrl, wcn_sw)
++		// pdc = "{class: wlan_pdc, ss: rf, res: s5f.m, enable: 1}", "..."; // what the always-on processor is told of the
++		//                              // radio's power domains before it is powered: the cnss node's qcom,pdc_init_table,
++		//                              // one message each
+ 		// radio-addresses = <0xa0000000>; // optional: where the radio's own addresses begin behind its IOMMU
+ 		//                              // (the Wi-Fi node's qcom,iommu-dma-addr-pool); 0xa0000000 if not said
+ 		// msi-register = <0x17a10040>; // optional: the interrupt controller's register the radio writes its
+diff --git a/arch/arm64/boot/dts/_template/soc.dtsi b/arch/arm64/boot/dts/_template/soc.dtsi
+--- a/arch/arm64/boot/dts/_template/soc.dtsi
++++ b/arch/arm64/boot/dts/_template/soc.dtsi
+@@ -224,6 +224,102 @@
+ 		timeout-scale = <20>;           // optional: how many times longer the kernel waits for a lock; for emulators
+ 	};
+ 
++	// The first PCIe controller and its PHY (the qcom,pci-msm node at the SoC's first controller address, with its
++	// driver's "cesta" state manager, and "qcom,pcie-crm-v2", the resource manager its votes go to), for the feature
++	// "wifi-wcn7850": a radio on it is brought up from nothing (drivers/net/pcie.c).  The blocks are the node's reg-names;
++	// bar0, bar1 and window are where the endpoint's BARs and the root port's memory window go, in the node's "ranges"
++	// ("conf" is the configuration space of the bus under the root port).  The rest is what no device tree says
++	// outright: the places of the controller's clocks, power domains and resets in the clock controller (the stock
++	// gcc-CODENAME.c; the power domains' collapse votes: the syscon node the tree's qcom,collapse-vote points at) --,
++	// and the PHY's and the state manager's register data, which the tree keeps as the node's properties
++	// (qcom,phy-sequence, qcom,pcie-sm-seq, qcom,pcie-sm-branch-seq).  One SM8750's values, from its phone's tree.
++	pcie {
++		parf = <0x01c00000>;            // the controller's own registers (reg "parf"): DesignWare's DBI, Qualcomm's PARF beyond it
++		phy = <0x01c06000>;             // the PHY's registers (reg "phy")
++		dm-core = <0x40000000>;         // the root port's own registers and configuration (reg "dm_core")
++		elbi = <0x40000f20>;            // reg "elbi": the link's state, as the root port tells it
++		iatu = <0x40001000>;            // reg "iatu": the outbound windows' viewport
++		conf = <0x40100000>;            // reg "conf": the configuration space of the bus under the root port
++		sm = <0x01d07000>;              // reg "pcie_sm": the state manager
++		crm = <0x01d01000>;             // crm@1d01000 (qcom,pcie-crm-v2), its reg "base": the resource manager the votes go to
++		tcsr = <0x0f204008>;            // clock-controller@f204008 (qcom,CODENAME-tcsrcc): the reference clock's switch, bit 0
++		bar0 = <0x40400000>;            // where the endpoint's BAR0 is put, in the memory "ranges": its MHI registers (2 MiB)
++		bar1 = <0x40300000>;            // ... and its BAR1 (32 KiB)
++		window = <0x40300000 0x40600000>; // the root port's memory window: where it begins and where it ends, whole megabytes
++		dma = <0x18000000 0x8000000>;  // the radio's memory as its device sees it: a pool of the kernel's memory behind a context
++		                                // of the SMMU's for the radio's stream (smmu { } wifi-stream) -- where it begins, and how
++		                                // much: whole blocks of 2 MiB (128 MiB here: between the device tree's reserved IOMMU regions
++		                                // of this phone, as Android's own cnss driver lays its pool out).  Its first page takes the
++		                                // endpoint's interrupts
++		sid = <0x2000 0x2c00>;          // the root complex's table of bus/device/function to stream ID (256 entries of 4 bytes), and
++		                                // its switch (bit 0: bypass): offsets in the controller's own registers
++		dma-limit = <0xb0000000>;     // booted over MHI, the radio is told its addresses end here: past the pool, as far as the device
++		                                // tree's reserved regions of its IOMMU leave a gap (Android's own driver's window); 0 or none:
++		                                // the pool's own end
++		// In the clock controller (clocks { } gcc): registers' offsets, from the stock kernel's gcc-CODENAME.c
++		gcc-rscc-vote = <0x52010 0x14 0x15>; // the register that votes for the RSCC's two clocks (gcc_pcie_rscc_cfg_ahb_clk,
++		                                      // gcc_pcie_rscc_xo_clk: always on in the stock kernel's own start), and their bits
++		gcc-collapse-votes = <0x5214c 0x00 0x02>; // the register holding the two power domains' collapse votes, the controller
++		                                              // domain's bit, the PHY domain's
++		gcc-gdsc = <0x6b004 0x6c000>;   // the two power domains' control words (qcom,gdsc@...: gcc_pcie_0_gdsc, gcc_pcie_0_phy_gdsc):
++		                                // bit 0 collapses; the word after, bit 16: on
++		gcc-sources = <0x6b084 0x001 0x6b068 0x605>; // the AUX clock's source and the PHY's reference, each a command register
++		                                             // (gcc_pcie_0_aux_clk_src, gcc_pcie_0_phy_rchng_clk_src) and its configuration
++		// The branches, each "a vote register, its bit there, the register whose bit 31 says the clock is off (0: none does)":
++		// gcc_pcie_0_slv_axi_clk, gcc_pcie_0_mstr_axi_clk (BRANCH_HALT_SKIP: hardware-gated, no register says of it),
++		// gcc_pcie_0_cfg_ahb_clk, gcc_pcie_0_aux_clk, gcc_pcie_0_slv_q2a_axi_clk,
++		// gcc_pcie_0_phy_rchng_clk, gcc_cnoc_pcie_sf_axi_clk, gcc_aggre_noc_pcie_axi_clk (no register says of it),
++		// gcc_ddrss_pcie_sf_qtb_clk (likewise)
++		gcc-clocks = <0x52008 0x00 0x6b020
++		              0x52008 0x01 0x00000
++		              0x52008 0x02 0x6b040
++		              0x52008 0x03 0x6b044
++		              0x52008 0x05 0x6b01c
++		              0x52000 0x16 0x6b064
++		              0x52008 0x06 0x10058
++		              0x52000 0x0c 0x00000
++		              0x52000 0x13 0x00000>;
++		gcc-pipe = <0x52008 0x04 0x00000>; // gcc_pcie_0_pipe_clk: likewise (BRANCH_HALT_SKIP), voted for once the PHY gives its clock
++		gcc-pipe-source = <0x6b080>;      // gcc_pcie_0_pipe_clk_src: the two lowest bits say whose clock the PIPE clock is (0: the PHY's)
++		gcc-resets = <0x6b000 0x6c01c>;   // the controller's reset and the PHY's (GCC_PCIE_0_BCR, GCC_PCIE_0_PHY_BCR): bit 0 of each
++		// The PHY's registers, an offset and a value each: the node's qcom,phy-sequence (its delays are all zero)
++		phy-sequence = <0x440 0x3 0xc0 0x1 0xcc 0x62 0xd0 0x2
++			              0x60 0xf8 0x64 0x1 0x0 0x93 0x4 0x1
++			              0xe0 0x90 0xe4 0x82 0xf4 0x7 0x70 0x2
++			              0x10 0x2 0x74 0x16 0x14 0x16 0x78 0x36
++			              0x18 0x36 0x110 0x8 0xbc 0xa 0x120 0x42
++			              0x80 0x4 0x84 0xd 0x20 0xa 0x24 0x1a
++			              0x88 0x41 0x28 0x34 0x90 0xab 0x94 0xaa
++			              0x98 0x1 0x30 0x55 0x34 0x55 0x38 0x1
++			              0x140 0x14 0x164 0x34 0x3c 0x1 0x1c 0x4
++			              0x174 0x16 0x1bc 0xf 0x170 0xa0 0x13a4 0x38
++			              0x12dc 0x11 0x1360 0xbf 0x1364 0xbf 0x1368 0xb7
++			              0x136c 0xea 0x135c 0x3f 0x1374 0x9 0x1378 0x49
++			              0x137c 0x1b 0x1380 0x8f 0x1370 0xd1 0x1388 0x9
++			              0x138c 0x49 0x1390 0x1b 0x1394 0x8f 0x1384 0xd1
++			              0x12c4 0x3e 0x12c8 0x1e 0x12cc 0xd2 0x1208 0x9
++			              0x1214 0x5 0x124c 0x8 0x1250 0x8 0x12d8 0x9
++			              0x1318 0x1c 0x131c 0x60 0x12f8 0x7 0x13f8 0x8
++			              0x1800 0x0 0x1084 0x35 0x108c 0x10 0x1090 0x31
++			              0x1094 0x7f 0x10e4 0x2 0x1040 0x8 0x103c 0x14
++			              0x1ba4 0x38 0x1adc 0x11 0x1b60 0xbf 0x1b64 0xbf
++			              0x1b68 0xb7 0x1b6c 0xea 0x1b5c 0x3f 0x1b74 0x9
++			              0x1b78 0x49 0x1b7c 0x1b 0x1b80 0x8f 0x1b70 0xd1
++			              0x1b88 0x9 0x1b8c 0x49 0x1b90 0x1b 0x1b94 0x8f
++			              0x1b84 0xd1 0x1ac4 0x3e 0x1ac8 0x1e 0x1acc 0xd2
++			              0x1a08 0x9 0x1a14 0x5 0x1a4c 0x8 0x1a50 0x8
++			              0x1ad8 0x9 0x1b18 0x1c 0x1b1c 0x60 0x1af8 0x7
++			              0x1bf8 0x8 0x1884 0x35 0x188c 0x10 0x1890 0x31
++			              0x1894 0x7f 0x18e4 0x2 0x1840 0x8 0x183c 0x14
++			              0x4dc 0x5 0x588 0x77 0x598 0xb 0x8a4 0x1e
++			              0x8f4 0x27 0x5e4 0xf 0x80c 0x1d 0x814 0x7
++			              0x820 0xc1 0x894 0x0 0x8f8 0x1f 0x5d0 0x8c
++			              0x568 0x17 0x570 0x2e 0x400 0x0 0x444 0x3>;
++		sm-sequence = <0x1c018081 0x70074002 0x50028000 0x28007003 0x80804002 0x70021c01 0x18001802 0x70005000 0x10004000
++		              0x80814002 0x18001c01 0x1c018080 0x00000100>; // the state manager's: the node's qcom,pcie-sm-seq
++		sm-branch-sequence = <0x04 0x1c 0x24 0x2c 0x00 0x00 0x00>; // ... and its branches': qcom,pcie-sm-branch-seq
++	};
++
+ 	virtio {
+ 		mmio = <0x0a000000>;            // for "virtio" (an emulator): the first virtio,mmio node's reg
+ 		transports = <32>;              // how many of those nodes follow it, 0x200 bytes apart
+diff --git a/darwin/userland/root26-darwin.sh b/darwin/userland/root26-darwin.sh
+--- a/darwin/userland/root26-darwin.sh
++++ b/darwin/userland/root26-darwin.sh
+@@ -406,6 +406,25 @@ APPSTORED_PY
+ 	# the walk that fills var.skel happens earlier in this script, so this one is listed by hand
+ 	printf 'f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.appstored.plist\t/var/mobile/Library/Preferences/com.apple.appstored.plist\n' >> $T/etc/var.skel
+ fi
++# The Wi-Fi driver's link (a radio the kernel brings up on PCIe: drivers/net/pcie.c, the board's "wifi-wcn7850") comes up about
++# half a minute after configd starts, and on iOS InterfaceNamer gives an interface that appears after the first boot of a data
++# volume a network service -- DHCP, the routers, the name servers -- only when its control preference has ConfigureNewInterfaces
++# (configd's Plugins/InterfaceNamer/ifnamer.c).  Without it the network is joined, wifid waits for it to become routable, and
++# nothing is ever sent through it: "net: en0 so far 0 frames sent".  K90's package puts the same file into its data volume; here
++# the template of /private/var puts it in before configd starts, from the small image's fw/, on a board whose radio it is.
++if [ -d "$T/fw" ] && [ -n "$BOARD" ] && grep -q wifi-wcn7850 "$IOS_REPO/arch/arm64/boot/dts/$BOARD/board.dts"; then
++	cat > "$T/fw/com.apple.InterfaceNamer.control.plist" <<'EOF'
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++	<key>ConfigureNewInterfaces</key>
++	<true/>
++</dict>
++</plist>
++EOF
++	printf 'd\t755\t0\t0\t/private/var/preferences/SystemConfiguration\nf\t644\t0\t0\t/private/var/preferences/SystemConfiguration/com.apple.InterfaceNamer.control.plist\t/fw/com.apple.InterfaceNamer.control.plist\n' >> $T/etc/var.skel
++fi
+ 
+ # The persona manifest. usermanagerd reads /private/var/keybags/persona.kb as it starts and aborts without
+ # it ("Daemon failed to load persona manifest."), and every daemon that asks it for the user's personas
+diff --git a/drivers/board/board.h b/drivers/board/board.h
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -71,6 +71,9 @@ enum {
+ 	                                         * as redwood has it (drivers/bluetooth/bt_wcn6750.c, drivers/bluetooth/bt_host.c) */
+ 	DARWIN_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+ 	DARWIN_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* a Synaptics TCM touch screen on SPI, wired as touch { } says (drivers/input/synaptics.c) */
++	DARWIN_HAS_WIFI_WCN7850    = 1u << 25,  /* a WCN7850 radio on the SoC's first PCIe controller, brought up from nothing:
++	                                         * the controller's power domains and clocks, the PHY, the link and the endpoint's
++	                                         * windows (drivers/net/pcie.c); where the controller's blocks are is data (pcie { }) */
+ };
+ 
+ /* how the panel's light is set (drivers/video/backlight.c) */
+@@ -393,8 +396,66 @@ struct darwin_board {
+ 		char supply[3][8];              /* RPMh's names of the radio's vdd-cx-mx, 1.8 V and 1.3 V; "": not said */
+ 		uint32_t radio_addresses, msi_register; /* iommu pool base / msi_addr reg; 0: driver's first-phone defaults */
+ 		const char *board_data, *regdb; /* the radio's board data and regulatory database, in fw-wifi/ */
++		/* a radio brought up over PCIe (drivers/net/pcie.c): its rails voted for in this order, its pins, the always-on
++		 * processor's messages for it, and the image it is booted with over MHI; NULL or 0: not said */
++		const char *rail[8];            /* RPMh's names of the rails it is switched on with */
++		uint16_t rail_mv[8];            /* ... and each one's voltage */
++		uint8_t rail_count;
++		uint32_t endpoint;              /* what the endpoint's first configuration word must read: its device and its vendor */
++		int16_t perst, wake, sw_ctrl_cx;   /* the endpoint's reset, the controller's wake pin, the coexistence sw-ctrl: -1, not said */
++		uint8_t clkreq_pin, clkreq_function;   /* the controller's clock request pin, and its function for it */
++		uint8_t sol[2];                 /* the host's and the device's SOL pins */
++		uint8_t sw_ctrl_function;       /* the function the two sw-ctrl pins (pin[2], and sw_ctrl_cx) are set to */
++		const char *pdc[8];             /* what the always-on processor is told of the radio's power domains before it is
++		                                 * powered (the tree's qcom,pdc_init_table), a message each */
++		uint8_t pdc_count;
++		char firmware[24];             /* booted over MHI (pcie_step=11, 12), its image as fw/ of the small image has it (fw-wifi/):
++		                                 * its secondary boot loader in front; "": not said, and the firmware is not booted */
++		uint64_t firmware_fnv;         /* ... and the FNV-1a of 64 bits of the image's bytes: what is found is checked against it */
++		const char *phy_ucode, *aux_ucode, *trace_config;   /* what the firmware is told of before its driver comes (pcie_step=11
++		                                 * to 14): its two microcodes and its trace configuration, as fw/ has them; NULL: not said */
+ 	} wifi;
+ 
++	/* the first PCIe controller and its PHY (soc: pcie { }): what a radio on it is brought up with (drivers/net/pcie.c).  The
++	 * clock controller is the SoC file's already (clocks { }); these are its registers' offsets in it. */
++	struct {
++		uint32_t parf, phy;            /* the controller's own registers (the tree's reg "parf": DesignWare's DBI, and
++		                                 * Qualcomm's PARF beyond it); the PHY's (reg "phy") */
++		uint32_t dm_core, elbi;        /* the root port's own registers and configuration (reg "dm_core"); the link's
++		                                 * state as the root port tells it (reg "elbi") */
++		uint32_t iatu, conf;           /* the outbound windows' viewport (reg "iatu"); the configuration space of the
++		                                 * bus under the root port (reg "conf") */
++		uint32_t sm, crm;              /* the state manager (reg "pcie_sm"); the resource manager the controller's votes
++		                                 * go to (crm@N, "qcom,pcie-crm-v2": its reg "base") */
++		uint32_t tcsr;                 /* the TCSR's register that switches the reference clock on (bit 0) */
++		uint32_t bar0, bar1;           /* where the endpoint's BAR0 and BAR1 are put, in the root port's memory window */
++		uint32_t window[2];            /* the root port's memory window: where it begins, and where it ends */
++		uint32_t gcc_rscc_vote[3];     /* the register that votes for the RSCC's two clocks, and their bits there */
++		uint32_t gcc_collapse_votes[3];   /* the register holding the two power domains' collapse votes, the controller
++		                                 * domain's bit, the PHY domain's */
++		uint32_t gcc_gdsc[2];          /* the two power domains' control words (bit 0 collapses; the word after, bit
++		                                 * 16: on): the controller's, the PHY's */
++		uint32_t gcc_sources[8];       /* the AUX clock's source and the PHY's reference: a command register and its
++		                                 * configuration, each */
++		uint32_t gcc_clocks[54];       /* the branches: a vote register, a bit there, and the register whose bit 31
++		                                 * says the clock is off (0: none does), each */
++		uint32_t gcc_pipe[3];          /* the PIPE clock: likewise, voted for once the PHY gives its clock */
++		uint32_t gcc_pipe_source;      /* the register whose two lowest bits say whose clock the PIPE clock is (0: the PHY's) */
++		uint32_t gcc_resets[2];        /* the controller's reset and the PHY's (BCR): bit 0 of each asserts */
++		uint32_t dma[2];               /* the radio's memory for the device: where the kernel's pool for it begins, and how
++		                                 * many bytes: whole blocks of 2 MiB from a block's start */
++		uint32_t sid[2];               /* the root complex's table of bus/device/function to stream ID (256 entries of 4 bytes),
++		                                 * and its switch (bit 0: bypass): offsets in the controller's own registers */
++		uint32_t dma_limit;            /* booted over MHI, where the radio is told its addresses end: beyond the pool of dma, as far
++		                                 * as the device tree's reserved regions leave a gap (Android's own driver's window); 0: the
++		                                 * pool's own end */
++		uint32_t phy_sequence[256];    /* the PHY's registers: an offset and a value each (the tree's qcom,phy-sequence) */
++		uint32_t sm_sequence[32];      /* the state manager's sequence (qcom,pcie-sm-seq), and ... */
++		uint32_t sm_branch_sequence[32];   /* ... its branches' (qcom,pcie-sm-branch-seq), word for word */
++		uint8_t gcc_source_count, gcc_clock_count, gcc_reset_count;   /* in entries */
++		uint8_t phy_count, sm_count, sm_branch_count;
++	} pcie;
++
+ 	/* the cameras as the phone has them wired (board: camera { } and its sensor@N { }) */
+ 	struct {
+ 		uint8_t pmic_sda, pmic_scl;     /* the I2C bus of the PMIC whose regulators feed the sensors (a PM8008) */
+diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -199,6 +199,9 @@ darwin_drivers_init(void)
+ 	if (CONFIG_BT_WCN6750) {
+ 		darwin_bt_wcn6750_init();  /* boot-arg bt=N: a WCN6750 wired as redwood's, for bluetoothd */
+ 	}
++	if (CONFIG_WIFI_PCIE) {
++		darwin_pcie_init();  /* boot-arg pcie_step=N: a radio on the first PCIe controller, after RPMh's and the mailbox's other users */
++	}
+ 
+ 	/* storage that is not the phone's own */
+ 	if (CONFIG_VIRTIO_BLK) {
+@@ -218,6 +221,7 @@ void
+ darwin_drivers_stop(void)
+ {
+ 	darwin_adreno_stop();           /* a GPU kept for the system is given back while there is a thread to wait in */
++	darwin_pcie_stop();             /* a radio on PCIe put back, if it was brought up */
+ 	darwin_wifi_stop();
+ 	darwin_adsp_stop();
+ 	darwin_mpss_stop();
+@@ -228,6 +232,7 @@ static const struct {
+ 	const char *name;
+ 	void (*quiesce)(void);
+ } endings[] = {
++	PUT_AWAY(pcie),                /* a radio on PCIe: in reset, off, its votes withdrawn, if it was brought up */
+ 	PUT_AWAY(bt_uart),             /* Bluetooth enable low and its power/clock votes dropped */
+ 	PUT_AWAY(ufs),                 /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
+ 	PUT_AWAY(adreno),              /* the GPU block, if it was started, has tables in memory that is about to be reused */
+diff --git a/drivers/net/Kconfig b/drivers/net/Kconfig
+--- a/drivers/net/Kconfig
++++ b/drivers/net/Kconfig
+@@ -21,4 +21,29 @@ config WIFI_WCN6750
+ 	  driver (kernel/lx) behind a station boundary, Apple80211's requests answered (drivers/net/wifi.c, the board's
+ 	  "wifi-wcn6750", wifi=1).
+ 
++config WIFI_PCIE
++	bool "A radio on the SoC's first PCIe controller, brought up from nothing"
++	default y
++	select QCOM_TLMM
++	select QCOM_RPMH
++	select QCOM_CMD_DB
++	select QCOM_SMMU
++	select QCOM_QRTR
++	help
++	  The first PCIe controller's power domains and clocks, its PHY, the link to the endpoint and the endpoint's
++	  windows, as a radio on it (a WCN7850) is switched on: what the stock kernel spreads over its regulator,
++	  pinctrl, clock, AOP mailbox and PCIe host drivers (drivers/net/pcie.c, the board's "wifi-wcn7850", pcie_step=).
++	  Then its firmware is booted over the link by the MHI host (drivers/net/mhi_host.c), and the QRTR over the
++	  link's channels is given to the kernel as its router (sys/board/qrtr.h), for the QMI helpers; and the radio
++	  is handed to the Wi-Fi driver's object (the Linux ath12k on kernel/lx), which reaches the chip's registers
++	  through windows of the link for it.
++
++config MHI_HOST
++	def_bool y
++	help
++	  The MHI host (drivers/net/mhi_host.c): a device's boot over BHI and BHIe -- its states, its command ring,
++	  its event rings and the transfer rings of the channels it carries --, as a radio on PCIe is brought up with
++	  (Linux: drivers/bus/mhi/host).  A library: it starts nothing; drivers/net/pcie.c's steps 11 and 12 bring
++	  the WCN7850 up with it.
++
+ endmenu
+diff --git a/drivers/net/lx.c b/drivers/net/lx.c
+--- a/drivers/net/lx.c
++++ b/drivers/net/lx.c
+@@ -90,6 +90,15 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
+ {
+ 	vm_offset_t cached = 0, uncached;
+ 	uint64_t physical;
++	/* (a radio the kernel brought up on a bus of its own has its memory in the pool the bus showed the radio: drivers/net/pcie.c's, before any is allocated) */
++	{
++		extern void *darwin_pcie_radio_memory(unsigned long size, unsigned long long *address);
++		void *shown = darwin_pcie_radio_memory(size, address);
++
++		if (shown != NULL) {
++			return shown;
++		}
++	}
+ 	bool early = false;
+ 
+ 	size = round_page(size);
+@@ -132,6 +141,15 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
+ void *
+ lx_os_map_registers(unsigned long long physical, unsigned long size)
+ {
++	{
++		/* (a radio on PCIe: its registers are its bus's own BAR, mapped whole -- the driver reaches the windows through drivers/net/pcie.c, and the rest directly) */
++		extern void *darwin_pcie_map_registers(unsigned long long physical, unsigned long size);
++		void *whole = darwin_pcie_map_registers(physical, size);
++
++		if (whole != NULL) {
++			return whole;
++		}
++	}
+ 	unsigned long long page = trunc_page(physical);
+ 	uint64_t window = 0, window_size = 0;
+ 	vm_offset_t mapped;
+@@ -287,6 +305,11 @@ lx_os_firmware(const char *name, const void **data, unsigned long *size)
+ int
+ lx_os_rproc_boot(void)
+ {
++	extern bool darwin_pcie_ready(void);
++
++	if (darwin_pcie_ready()) {
++		return 0;                           /* (a radio on PCIe: drivers/net/pcie.c booted its firmware, and it is up) */
++	}
+ 	return darwin_wifi_dsp_is_up() ? 0 : ENXIO;
+ }
+ 
+diff --git a/drivers/net/wifi.c b/drivers/net/wifi.c
+--- a/drivers/net/wifi.c
++++ b/drivers/net/wifi.c
+@@ -1353,8 +1353,8 @@ steps_over(uint32_t done)
+  * The network of the file, joined the way anybody joins one: by asking the station. Darwin's Wi-Fi
+  * side may ask for another later, or for none.
+  */
+-static void
+-join_given(uint64_t began)
++void
++darwin_wifi_join_given(uint64_t began)
+ {
+ 	static struct darwin_sta_join what;
+ 	struct darwin_sta_state *state;
+@@ -1436,7 +1436,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
+ 	if (failed == 0) {
+ 		tell("wifi: THE RADIO IS UP, %llu.%llu s after the kernel began on it\n", (now_us() - began) / 1000000,
+ 		    (now_us() - began) / 100000 % 10);
+-		join_given(began);
++		darwin_wifi_join_given(began);
+ 	} else if (ending) {
+ 		tell("wifi: the run ends before the radio is up (step %u not done, %llu s in): it is not brought up further\n", failed,
+ 		    (now_us() - began) / 1000000);
+diff --git a/drivers/net/wifi.h b/drivers/net/wifi.h
+--- a/drivers/net/wifi.h
++++ b/drivers/net/wifi.h
+@@ -68,6 +68,8 @@ extern const uint8_t *darwin_wifi_driver_file(const char *name, uint64_t *size);
+ extern bool darwin_wifi_radio_address(uint8_t *address);
+ /* The network to join: name and passphrase, the buffers' sizes in and the lengths out. */
+ extern bool darwin_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, unsigned *passphrase_length);
++extern void darwin_wifi_join_given(uint64_t began);    /* the network of fw/network joined by asking the station: for a radio the
++                                                        * kernel brought up on a bus of its own too (drivers/net/pcie.c) */
+ 
+ /* ---- drivers/net/wlfw.c: step 15 of wifi_step=N ---- */
+ 
+diff --git a/include/board/drivers.h b/include/board/drivers.h
+--- a/include/board/drivers.h
++++ b/include/board/drivers.h
+@@ -51,6 +51,7 @@ void darwin_thermal_init(void);        /* thermal=N: held back when hot */
+ void darwin_wifi_init(void);           /* wifi=1: the phone's Wi-Fi; wifi_step=N: the first N steps of it */
+ void darwin_adsp_init(void);           /* adsp=1: the audio DSP started and linked; adsp_step=N: the first N steps */
+ void darwin_mpss_init(void);           /* modem=1: the modem started and linked; modem_step=N: the first N steps */
++void darwin_pcie_init(void);           /* pcie_step=N: a radio on the SoC's first PCIe controller, brought up from nothing */
+ void darwin_audio_init(void);          /* /dev/darwin-audio */
+ void darwin_virtio_sound_init(void);   /* virtio_sound=1: QEMU's virtio sound device */
+ void darwin_speaker_init(void);        /* speaker_probe=N: a look at the speaker amplifiers */
+@@ -71,10 +72,12 @@ void darwin_adreno_stop(void);         /* the GPU kept for the system given back
+ void darwin_wifi_stop(void);           /* the Wi-Fi DSP shut down, if it was started */
+ void darwin_adsp_stop(void);           /* ... and the audio DSP */
+ void darwin_mpss_stop(void);           /* ... and the modem */
++void darwin_pcie_stop(void);           /* ... and a radio on PCIe put back, if it was brought up */
+ 
+ /* ---- put away, in this order ---- */
+ 
+ void darwin_ufs_close(void);           /* before the other processors are stopped: no read of the storage in flight from here on */
++void darwin_pcie_quiesce(void);        /* a radio on PCIe: in reset, off, its votes withdrawn, if it was brought up */
+ void darwin_bt_uart_quiesce(void);
+ void darwin_ufs_quiesce(void);
+ void darwin_adreno_quiesce(void);
+diff --git a/include/board/lx.h b/include/board/lx.h
+--- a/include/board/lx.h
++++ b/include/board/lx.h
+@@ -60,6 +60,18 @@ int	 lx_os_firmware(const char *name, const void **data, unsigned long *size);
+ int	 lx_os_rproc_boot(void);
+ /* the radio's own address (six bytes), if the machine has one for it: 1, or 0 and nothing written */
+ int	 lx_os_radio_address(unsigned char *address);
++/*
++ * A radio reached through windows of its bus (a WCN7850 on PCIe, which drivers/net/pcie.c brought up): one register of the
++ * chip's, OFFSET from the start of its first, read or written through whichever window holds it, by the kernel's -- all
++ * ones, or nothing written, where the driver may not go or the firmware does not run; the radio's own processor asked to
++ * wake for its registers to answer (0, or -1) and let to sleep again; and whether its cold calibration was done by
++ * whoever brought its firmware up.
++ */
++unsigned lx_os_radio_read32(unsigned offset);
++void	 lx_os_radio_write32(unsigned offset, unsigned value);
++int	 lx_os_radio_wake(void);
++void	 lx_os_radio_sleep(void);
++int	 lx_os_radio_calibrated(void);
+ /*
+  * The network the radio is to join, if the machine was given one: its name and its passphrase,
+  * into buffers whose sizes come in and whose contents' lengths go out. 1, or 0.
+diff --git a/kernel/build.sh b/kernel/build.sh
+--- a/kernel/build.sh
++++ b/kernel/build.sh
+@@ -209,6 +209,10 @@ update $SL/include/kernel/os/firehose_types.defs < libdispatch/src/firehose/fire
+ # the kernel. Without it the kernel has no radio, and wifi=1 says so.
+ WIFI_OBJECT=$XNUDEPS/build/ath11k/out/ath11k.o
+ [ -f "$WIFI_OBJECT" ] || WIFI_OBJECT=
++# This phone's radio is on PCIe, and its driver is Linux's ath12k on the same layer (the phone's repository, tools/mk-wifi-driver.sh):
++# its object stands in for the other's when it is there.
++ATH12K_OBJECT=$XNUDEPS/build/ath12k/out/ath12k.o
++[ -f "$ATH12K_OBJECT" ] && WIFI_OBJECT=$ATH12K_OBJECT
+ # (make does not know the kernel depends on it: an ath11k.o newer than the linked kernel would not be in it, the old
+ # driver linked again from the link's leftovers. Those go, and the kernel is linked anew with it.)
+ OBJECT=mach.$(printf '%s' "$KERNEL_CONFIG" | tr '[:upper:]' '[:lower:]').$(printf '%s' "$MACHINE_CONFIG" | tr '[:upper:]' '[:lower:]') # (mach.development.bcm2837)
+diff --git a/kernel/lx/src/lx_80211.c b/kernel/lx/src/lx_80211.c
+--- a/kernel/lx/src/lx_80211.c
++++ b/kernel/lx/src/lx_80211.c
+@@ -628,20 +628,50 @@ management(struct lx_radio *radio, uint8_t *frame, unsigned kind)
+ 	return (frame + 24);
+ }
+ 
+-/* An Ethernet frame, through the driver's data path: the firmware makes 802.11 of it, and ciphers it once there is a key. */
++/*
++ * An Ethernet frame, through the driver's data path: the firmware makes 802.11 of it, and ciphers it once there is a key.
++ * A driver whose firmware is not told of that (the interface has not the encapsulation offload: Qualcomm's own ath12k, the
++ * radio's driver of the OnePlus 13) has the 802.11 frame made here, as the layer of the first port did: given the Ethernet frame
++ * as it was, message 2 of the handshake never reached the access point -- three times over -- and it asked us to leave
++ * (2026-11-25).
++ */
+ static bool
+ ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
+ {
+ 	struct sk_buff *skb;
+ 	uint8_t *bytes;
++	bool control_port = length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e;   /* the handshake's, or a key of ours: never ciphered */
++	bool native = radio->vif != NULL && !(radio->vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED);
+ 
+-	if (radio->vif == NULL || radio->sta == NULL || (skb = frame_new(radio, length, &bytes)) == NULL) {
++	if (radio->vif == NULL || radio->sta == NULL || (skb = frame_new(radio, length + (native ? 18 : 0), &bytes)) == NULL) {
+ 		radio->sent_lost++;
+ 		return (false);
+ 	}
+-	memcpy(bytes, frame, length);
+-	IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
+-	IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
++	skb->protocol = cpu_to_be16((unsigned)frame[12] << 8 | frame[13]);
++	if (native) {
++		uint16_t sequence;
++
++		bzero(bytes, 24);
++		lx_os_lock();
++		sequence = (uint16_t)((radio->data_sequence++ & 0x0fff) << 4);
++		lx_os_unlock();
++		bytes[0] = 0x08;                      /* a data frame, to the access point ... */
++		bytes[1] = 0x01 | (!control_port && radio->pairwise_key != NULL ? 0x40 : 0);     /* ... protected once there is a key */
++		memcpy(bytes + 4, radio->target.address, ETH_ALEN);
++		memcpy(bytes + 10, radio->vif->addr, ETH_ALEN);
++		memcpy(bytes + 16, frame, ETH_ALEN); /* its third address: the network's, as the first one */
++		bytes[22] = (uint8_t)sequence;
++		bytes[23] = (uint8_t)(sequence >> 8);
++		memcpy(bytes + 24, "\xaa\xaa\x03\x00\x00\x00", 6);   /* LLC and SNAP */
++		memcpy(bytes + 30, frame + 12, 2);
++		memcpy(bytes + 32, frame + 14, length - 14);
++		IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_ASSIGN_SEQ;
++		IEEE80211_SKB_CB(skb)->control.hw_key = control_port ? NULL : radio->pairwise_key;
++	} else {
++		memcpy(bytes, frame, length);
++		IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
++		IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
++	}
+ 	radio->sent++;
+ 	radio->sent_at = lx_os_nanoseconds();
+ 	frame_send(radio, skb);
+diff --git a/kernel/lx/src/lx_80211.h b/kernel/lx/src/lx_80211.h
+--- a/kernel/lx/src/lx_80211.h
++++ b/kernel/lx/src/lx_80211.h
+@@ -121,6 +121,7 @@ struct lx_radio {
+ 	unsigned quality_asked, quality_signals;
+ 	int last_error;
+ 	unsigned sent, sent_lost, received, received_group, eapol, rekeys;
++	uint16_t data_sequence;                 /* of the 802.11 data frames made here (a driver without the encapsulation offload) */
+ 	/*
+ 	 * The receive and send paths' use of the station and the interface (a reply to the access point, its address, a frame
+ 	 * Darwin sends), against station_leave() and station_down() freeing them: users counts the frames being acted on,
+diff --git a/kernel/lx/src/lx_mlme.c b/kernel/lx/src/lx_mlme.c
+--- a/kernel/lx/src/lx_mlme.c
++++ b/kernel/lx/src/lx_mlme.c
+@@ -319,11 +319,29 @@ station_state(struct lx_radio *radio, enum ieee80211_sta_state from, enum ieee80
+ 	return (ret);
+ }
+ 
++/*
++ * What changed in the BSS, told to the driver.  Through bss_info_changed, while the driver is of the mac80211 that has
++ * one link to an interface; a driver of the mac80211 with several (the radio's here is of Linux 7) is told in two -- the
++ * link's parameters by link_info_changed, the interface's own by vif_cfg_changed -- and leaves bss_info_changed empty:
++ * LinuxKPI's ieee80211_ops has the three.  Called regardless of that once, it was a jump to 0 and a panic (the OnePlus 13,
++ * 2026-11-25: the first call is after the network's key).  There is one link here, the first.
++ */
+ static void
+ bss_changed(struct lx_radio *radio, u64 what)
+ {
++	const u64 vif_mask = BSS_CHANGED_ASSOC | BSS_CHANGED_SSID | BSS_CHANGED_PS | BSS_CHANGED_IDLE | BSS_CHANGED_ARP_FILTER;
++
+ 	mutex_lock(&radio->wiphy->mtx);
+-	radio->ops->bss_info_changed(&radio->hw, radio->vif, &radio->vif->bss_conf, what);
++	if (radio->ops->bss_info_changed != NULL) {
++		radio->ops->bss_info_changed(&radio->hw, radio->vif, &radio->vif->bss_conf, what);
++	} else {
++		if ((what & ~vif_mask) != 0 && radio->ops->link_info_changed != NULL) {
++			radio->ops->link_info_changed(&radio->hw, radio->vif, &radio->vif->bss_conf, what & ~vif_mask);
++		}
++		if ((what & vif_mask) != 0 && radio->ops->vif_cfg_changed != NULL) {
++			radio->ops->vif_cfg_changed(&radio->hw, radio->vif, what & vif_mask);
++		}
++	}
+ 	mutex_unlock(&radio->wiphy->mtx);
+ }
+ 
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,101 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,103 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -179,6 +179,8 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/cell.c	standard
+ +bsd/dev/board/cellular.c	standard
+ +bsd/dev/board/lx.c	standard
+++bsd/dev/board/pcie.c	standard
+++bsd/dev/board/mhi_host.c	standard
+ +bsd/dev/board/sta.c	standard
+ +bsd/dev/board/apfs_check.c	optional apfs
+  
+diff --git a/tools/boards.py b/tools/boards.py
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -117,6 +117,20 @@ SOC_SCHEMA = {
+     'ipa': {'registers': (int, True), 'shared': (int, True), 'gsi': (int, True), 'imem': (int, True)},
+     'rpmh': {'cmd_db': (int, True), 'cmd_db_size': (int, True), 'rsc': (int, True), 'tcs_offset': (int, True)},
+     'scmi_perf': {'shmem': (int, True), 'mailbox': (int, True), 'doorbell': (int, True)},
++    # the first PCIe controller and its PHY (drivers/net/pcie.c): the node's reg-names; where the endpoint's BARs and the root port's
++    # memory window go; the clock controller's registers for the controller (offsets in clocks { } gcc); the PHY's and the
++    # state manager's register data (the node's properties)
++    'pcie': {'parf': (int, True), 'phy': (int, True), 'dm_core': (int, True), 'elbi': (int, True), 'iatu': (int, True),
++             'conf': (int, True), 'sm': (int, True), 'crm': (int, True), 'tcsr': (int, True), 'bar0': (int, True),
++             'bar1': (int, True), 'window': ([int], True), 'gcc_rscc_vote': ([int], True), 'gcc_collapse_votes': ([int], True),
++             'gcc_gdsc': ([int], True), 'gcc_sources': ([int], True), 'gcc_clocks': ([int], True), 'gcc_pipe': ([int], True),
++             'gcc_pipe_source': (int, True), 'gcc_resets': ([int], True), 'phy_sequence': ([int], True),
++             'sm_sequence': ([int], True), 'sm_branch_sequence': ([int], True),
++             # the radio's memory as its device sees it (the pool of the kernel's memory behind a context of the SMMU's):
++             # where it begins, and how much; and the root complex's table of bus/device/function to stream ID, and its switch
++             'dma': ([int], True), 'sid': ([int], True),
++             # booted over MHI, where the radio is told its addresses end (drivers/net/pcie.c's steps 11 and 12)
++             'dma_limit': (int, False)},
+     'virtio': {'mmio': (int, True), 'transports': (int, True)},
+     'cpufreq': {'block': (CPUFREQ_BLOCKS, False), 'epss': (int, True), 'epss_domain_size': (int, True),
+                 'domains': ([int], False), 'domain_cores': ([int], True)},
+@@ -181,7 +195,14 @@ BOARD_SCHEMA = {
+     'wifi': {'radio_model': (int, True), 'early_pool_mb': (int, False), 'dsp_memory': (int, False),
+              'board_data': (str, False), 'regdb': (str, False),
+              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False),
+-             'radio_addresses': (int, False), 'msi_register': (int, False)},
++             'radio_addresses': (int, False), 'msi_register': (int, False),
++              # what a radio brought up over PCIe needs (drivers/net/pcie.c; not given: a radio on the SoC's own bus, looked up only)
++              'supply_mv': ([int], False), 'endpoint': (int, False), 'perst': (int, False), 'clkreq': ([int], False),
++              'wake': (int, False), 'sol': ([int], False), 'sw_ctrl_cx': (int, False), 'sw_ctrl_function': (int, False),
++              'pdc': ([str], False),
++              # the radio booted over MHI: its image in fw/ of the small image, and the FNV-1a of 64 bits of its bytes
++              'firmware': (str, False), 'firmware_fnv': (U64, False),
++              'phy_ucode': (str, False), 'aux_ucode': (str, False), 'trace_config': (str, False)},
+     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
+                 'write_first': (U64, True)},
+     'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False)},
+@@ -206,10 +227,12 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
+                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
+                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
+                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
++                 'wifi-wcn7850': ('pins', 'clocks', 'rpmh', 'ipc', 'smmu', 'pcie'),
+                  'modem-sm7325': ('ipc', 'rpmh', 'smmu', 'ipa'),
+                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
+ # ... and the streams of the SMMU that a part's DMA comes in on: each [stream ID, mask], from the device tree's iommus
+-STREAMS_OF = {'speaker-aw88261': ('audio_stream',), 'wifi-wcn6750': ('wifi_stream',), 'camera-sm7325': ('camera_stream',),
++STREAMS_OF = {'speaker-aw88261': ('audio_stream',), 'wifi-wcn6750': ('wifi_stream',), 'wifi-wcn7850': ('wifi_stream',),
++                 'camera-sm7325': ('camera_stream',),
+               'modem-sm7325': ('ipa_stream', 'ipa_uc_stream')}
+ WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
+ # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
+@@ -237,6 +260,7 @@ FEATURE_BOOTARGS = {
+     'torch-pm8350c': 'torch=1 looks; torch=3 is the light for Darwin',
+     'camera-sm7325': 'cam=N',
+     'wifi-wcn6750': 'wifi=1',
++    'wifi-wcn7850': 'pcie_step=N looks, one more step each time',
+     'mic-wcd938x': 'mic=N with adsp=1',
+     'modem-sm7325': 'modem=1',
+     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
+@@ -379,6 +403,8 @@ def feature_needs(feature, board, soc):
+     radio = board.get('wifi')
+     if feature == 'wifi-wcn6750' and not (isinstance(radio, dict) and 'dsp_memory' in radio and 'dsp_memory_size' in radio):
+         needs.append('dsp_memory and dsp_memory_size in [wifi] of the board file')
++    if feature == 'wifi-wcn7850' and not (isinstance(radio, dict) and 'supply_mv' in radio and 'perst' in radio and 'pdc' in radio):
++        needs.append('supply_mv (with supplies), perst and pdc in [wifi] of the board file')
+     return needs
+ 
+ 
+@@ -401,6 +427,8 @@ def feature_requirements(feature):
+         of_board[section] = [key for key, (_, needed) in BOARD_SCHEMA[section].items() if needed] + list(TOUCH_NEEDS.get(feature, ()))
+     if feature == 'wifi-wcn6750':
+         of_board['wifi'] = ['radio_model', 'dsp_memory', 'dsp_memory_size']
++    if feature == 'wifi-wcn7850':
++        of_board['wifi'] = ['radio_model', 'supply_mv', 'perst', 'pdc']
+     return of_soc, of_board
+ 
+ 
+@@ -827,6 +855,42 @@ def load(problems=None):
+                                                      "peripheral's registers (0x18d: slave 1, registers 0x8d00)")
+             if keys['pon'] == keys['volume_up']:
+                 problems.add(f'{rel} [buttons]', 'pon and volume_up are two peripherals')
++        pcie = data.get('pcie')
++        if isinstance(pcie, dict):
++            if len(pcie['window']) != 2 or pcie['window'][0] >= pcie['window'][1] or pcie['window'][0] % 0x100000 or pcie['window'][1] % 0x100000:
++                problems.add(f'{rel} [pcie]', "window is the root port's memory window: where it begins and where it ends, whole megabytes")
++            if any(not pcie['window'][0] <= pcie[key] < pcie['window'][1] or pcie[key] % 0x1000 for key in ('bar0', 'bar1')):
++                problems.add(f'{rel} [pcie]', 'bar0 and bar1 are pages inside window')
++            for key, count in (('gcc_rscc_vote', 3), ('gcc_collapse_votes', 3), ('gcc_gdsc', 2), ('gcc_pipe', 3)):
++                if len(pcie[key]) != count:
++                    problems.add(f'{rel} [pcie]', f'{key} is {count} numbers')
++            for key, size, most in (('gcc_resets', 1, 2), ('gcc_sources', 2, 4), ('gcc_clocks', 3, 18), ('phy_sequence', 2, 128),
++                                    ('sm_sequence', 1, 32), ('sm_branch_sequence', 1, 32)):
++                if len(pcie[key]) % size or not 1 <= len(pcie[key]) // size <= most:
++                    problems.add(f'{rel} [pcie]', f'{key} is up to {most} entries of {size} numbers each')
++            registers = pcie['gcc_sources'][0::2] + pcie['gcc_clocks'][0::3] + [v for v in pcie['gcc_clocks'][2::3] if v] + \
++                pcie['gcc_gdsc'] + pcie['gcc_resets'] + [pcie['gcc_rscc_vote'][0], pcie['gcc_collapse_votes'][0], pcie['gcc_pipe_source']] + \
++                [pcie['gcc_pipe'][0]] + [v for v in pcie['gcc_pipe'][2::3] if v]
++            bits = pcie['gcc_rscc_vote'][1:] + pcie['gcc_collapse_votes'][1:] + pcie['gcc_clocks'][1::3] + [pcie['gcc_pipe'][1]]
++            if len(pcie['dma']) != 2 or pcie['dma'][0] % 0x200000 or pcie['dma'][1] % 0x200000 or not 0 < pcie['dma'][1] <= 0x20000000 or \
++                    (pcie['dma'][0] + pcie['dma'][1] - 1) >> 30 != pcie['dma'][0] >> 30:
++                problems.add(f'{rel} [pcie]', 'dma is where the radio sees its memory and how much of it: a size that is whole '
++                             'blocks of 2 MiB, at most 512 MiB, beginning at a block\'s start and within one gigabyte')
++            if len(pcie['sid']) != 2 or pcie['sid'][0] % 4 or pcie['sid'][1] % 4 or not 0 < pcie['sid'][0] < 0x10000 or \
++                    not 0 < pcie['sid'][1] < 0x10000 or pcie['sid'][1] - pcie['sid'][0] < 0x400:
++                problems.add(f'{rel} [pcie]', 'sid is where the root complex\'s table of bus/device/function to stream ID begins '
++                             '(256 entries of 4 bytes), and where its switch is after it: offsets in the controller\'s own registers')
++            if pcie.get('dma_limit', 0) and not pcie['dma'][0] + pcie['dma'][1] <= pcie['dma_limit'] < 0x100000000:
++                problems.add(f'{rel} [pcie]', 'dma_limit is where the radio is told its addresses end once booted over MHI: not '
++                             'before the pool of dma is done')
++            if any(not 0 < v < 0x100000 or v % 4 for v in registers) or any(v >= 32 for v in bits):
++                problems.add(f'{rel} [pcie]', 'the clock controller\'s registers are offsets in it: multiples of 4 above 0 and below '
++                             '0x100000 (and 0 where no register says of a branch); the bits are 0 to 31')
++            if any(not 0 <= v < 0x2000 or v % 4 for v in pcie['phy_sequence'][0::2]):
++                problems.add(f'{rel} [pcie]', 'phy_sequence is an offset in the PHY\'s registers (a multiple of 4 below 0x2000) and a value, each')
++            if any(not pcie[key] or pcie[key] % 0x1000 for key in ('parf', 'phy', 'dm_core', 'iatu', 'conf', 'sm', 'crm')) or \
++                    any(not pcie[key] or pcie[key] % 4 for key in ('elbi', 'tcsr')):
++                problems.add(f'{rel} [pcie]', 'parf, phy, dm-core, iatu, conf, sm and crm are where blocks begin (whole pages); elbi and tcsr are registers')
+         clock = data.get('rtc')
+         if clock is not None and (not 0 < clock['peripheral'] <= 0xfff or clock['peripheral'] & 0xff == 0):
+             problems.add(f'{rel} [rtc]', f'peripheral = {clock["peripheral"]:#x}: SPMI slave << 8 | the high byte of the '
+@@ -887,7 +951,37 @@ def load(problems=None):
+                 problems.add(f'{rel} [wifi]', 'pins are three different pins of the SoC, 0 to 255: the radio\'s enable, Bluetooth\'s reset, '
+                              'Bluetooth\'s sw-ctrl')
+             supplies = radio.get('supplies', ['a', 'b', 'c'])
+-            if len(supplies) != 3 or len(set(supplies)) != 3 or any(not re.fullmatch(r'[a-z0-9.]{1,7}', name) for name in supplies):
++            if 'supply_mv' in radio:
++                # what a radio brought up over PCIe needs (drivers/net/pcie.c): its rails voted for, as bluetooth { }'s are
++                pins = [radio.get(key) for key in ('perst', 'wake', 'sw_ctrl_cx')] + list(radio.get('sol', [])) + \
++                    list(radio.get('pins', [])) + list(radio.get('clkreq', []))[:1]
++                if 'supplies' not in radio or not 1 <= len(supplies) <= 8 or len(radio['supply_mv']) != len(supplies) or \
++                        len(set(supplies)) != len(supplies) or any(not 1 <= mv <= 5000 for mv in radio['supply_mv']) or \
++                        any(not re.fullmatch(r'[A-Za-z0-9_]{1,8}', name) for name in supplies):
++                    problems.add(f'{rel} [wifi]', 'with supply-mv, supplies are one to eight different names of RPMh resources, as the '
++                                 'command database has them ("smpd4": up to 8 letters, digits and underscores), and supply_mv matches them '
++                                 'in order, each 1 to 5000 millivolts: the rails a radio on PCIe is switched on with')
++                if len(radio.get('clkreq', [])) != 2 or not 0 <= radio['clkreq'][1] <= 15 or len(radio.get('sol', [])) != 2:
++                    problems.add(f'{rel} [wifi]', "clkreq is the clock request's pin and its function (0 to 15); sol is the host's SOL pin and the device's")
++                for key in ('endpoint', 'perst', 'wake', 'sw_ctrl_cx', 'sw_ctrl_function', 'pdc', 'pins'):
++                    if key not in radio:
++                        problems.add(f'{rel} [wifi]', f'{key} in [wifi] of the board file: a radio brought up over PCIe needs it')
++                # the image the radio is booted with: named and hashed together, by a name fw/ of the small image can hold
++                if ('firmware' in radio) != ('firmware_fnv' in radio) or \
++                        ('firmware' in radio and (not re.fullmatch(r'[A-Za-z0-9._-]{1,23}', radio['firmware']) or radio['firmware_fnv'] == 0)):
++                    problems.add(f'{rel} [wifi]', 'firmware is the name of the radio\'s image as fw/ of the small image has it (up to '
++                                 '23 letters, digits, dots, dashes and underscores), and firmware_fnv the FNV-1a of 64 bits of its '
++                                 'bytes: one with the other, or neither')
++                if any(key in radio and not re.fullmatch(r'[A-Za-z0-9._-]{1,63}', radio[key])
++                       for key in ('phy_ucode', 'aux_ucode', 'trace_config')):
++                    problems.add(f'{rel} [wifi]', 'phy_ucode, aux_ucode and trace_config are names of files as fw/ of the small '
++                                 'image has them (up to 63 letters, digits, dots, dashes and underscores), or not said')
++                if any(isinstance(pin, int) and not 0 <= pin <= 255 for pin in pins) or \
++                        (all(isinstance(pin, int) for pin in pins) and len(set(pins)) != len(pins)):
++                    problems.add(f'{rel} [wifi]', "perst, wake, sw-ctrl-cx, sol, clkreq's pin and pins are different pins of the SoC, 0 to 255")
++                if not 1 <= len(radio.get('pdc', [])) <= 8 or any(len(text) > 63 for text in radio.get('pdc', [])):
++                    problems.add(f'{rel} [wifi]', 'pdc is one to eight messages for the always-on processor, each at most 63 characters')
++            elif len(supplies) != 3 or len(set(supplies)) != 3 or any(not re.fullmatch(r'[a-z0-9.]{1,7}', name) for name in supplies):
+                 problems.add(f'{rel} [wifi]', 'supplies are three different names of RPMh resources, as the command database has them '
+                              '("smpb7": up to 7 lower-case letters, digits and dots): the radio\'s vdd-cx-mx, 1.8 V and 1.3 V')
+         if all(chip in data.get('features', []) for chip in IMU_CHIPS):
+@@ -1120,6 +1214,26 @@ def table_text(socs, boards):
+                        (f', .ipcc_interrupt = {ipc["ipcc_interrupt"]}' if 'ipcc_interrupt' in ipc else '') + ' },')
+         if 'ipa' in soc:
+             out.append('\t\t.ipa = { ' + ', '.join(f'.{key} = {soc["ipa"][key]:#010x}' for key in SOC_SCHEMA['ipa']) + ' },')
++        pcie = soc.get('pcie')
++        if pcie:
++            words = lambda values, size: ''.join(f'\n\t\t\t\t' + ', '.join(f'{v:#x}' for v in values[i:i + size]) + ',' for i in range(0, len(values), size))
++            out.append(f'\t\t.pcie = {{ .parf = {pcie["parf"]:#010x}, .phy = {pcie["phy"]:#010x}, .dm_core = {pcie["dm_core"]:#010x}, '
++                       f'.elbi = {pcie["elbi"]:#x}, .iatu = {pcie["iatu"]:#010x}, .conf = {pcie["conf"]:#010x},\n\t\t\t'
++                       f'.sm = {pcie["sm"]:#010x}, .crm = {pcie["crm"]:#010x}, .tcsr = {pcie["tcsr"]:#x}, .bar0 = {pcie["bar0"]:#010x}, '
++                       f'.bar1 = {pcie["bar1"]:#010x}, .window = {{ {pcie["window"][0]:#010x}, {pcie["window"][1]:#010x} }},\n\t\t\t'
++                       f'.gcc_rscc_vote = {{ {", ".join(f"{v:#x}" for v in pcie["gcc_rscc_vote"])} }}, '
++                       f'.gcc_collapse_votes = {{ {", ".join(f"{v:#x}" for v in pcie["gcc_collapse_votes"])} }}, '
++                       f'.gcc_gdsc = {{ {", ".join(f"{v:#x}" for v in pcie["gcc_gdsc"])} }}, '
++                       f'.gcc_resets = {{ {", ".join(f"{v:#x}" for v in pcie["gcc_resets"])} }}, .gcc_reset_count = {len(pcie["gcc_resets"])}, '
++                       f'.gcc_pipe = {{ {", ".join(f"{v:#x}" for v in pcie["gcc_pipe"])} }}, .gcc_pipe_source = {pcie["gcc_pipe_source"]:#x}, '
++                       f'.dma = {{ {pcie["dma"][0]:#x}, {pcie["dma"][1]:#x} }}, .sid = {{ {pcie["sid"][0]:#x}, {pcie["sid"][1]:#x} }}, '
++                       f'.dma_limit = {pcie.get("dma_limit", 0):#x},')
++            out.append('\t\t\t.gcc_sources = {' + words(pcie['gcc_sources'], 2) + f'\n\t\t\t}}, .gcc_source_count = {len(pcie["gcc_sources"]) // 2},')
++            out.append('\t\t\t.gcc_clocks = {' + words(pcie['gcc_clocks'], 3) + f'\n\t\t\t}}, .gcc_clock_count = {len(pcie["gcc_clocks"]) // 3},')
++            out.append('\t\t\t.phy_sequence = {' + words(pcie['phy_sequence'], 8) + f'\n\t\t\t}}, .phy_count = {len(pcie["phy_sequence"]) // 2},')
++            out.append(f'\t\t\t.sm_sequence = {{ {", ".join(f"{v:#x}" for v in pcie["sm_sequence"])} }}, .sm_count = {len(pcie["sm_sequence"])},')
++            out.append(f'\t\t\t.sm_branch_sequence = {{ {", ".join(f"{v:#x}" for v in pcie["sm_branch_sequence"])} }}, '
++                       f'.sm_branch_count = {len(pcie["sm_branch_sequence"])} }},')
+         rpmh = soc.get('rpmh')
+         if rpmh:
+             out.append(f'\t\t.rpmh = {{ .cmd_db = {rpmh["cmd_db"]:#010x}, .cmd_db_size = {rpmh["cmd_db_size"]:#x}, '
+@@ -1223,12 +1337,30 @@ def table_text(socs, boards):
+         radio = board.get('wifi')
+         if radio:
+             supplies = ", ".join(c_string(name) for name in radio.get("supplies", ["", "", ""]))
++            more = ''
++            if 'supply_mv' in radio:
++                # a radio brought up over PCIe (drivers/net/pcie.c): its rails voted for, as bluetooth { }'s are; the three names
++                # of a radio on the SoC's own bus are only looked up, and are not this one's
++                supplies = ''
++                more = (f'.rail = {{ {", ".join(c_string(name) for name in radio["supplies"])} }}, '
++                        f'.rail_mv = {{ {", ".join(str(mv) for mv in radio["supply_mv"])} }}, .rail_count = {len(radio["supplies"])}, '
++                        f'.endpoint = {radio["endpoint"]:#010x}, .perst = {radio["perst"]}, .wake = {radio["wake"]}, '
++                        f'.sw_ctrl_cx = {radio["sw_ctrl_cx"]}, .clkreq_pin = {radio["clkreq"][0]}, .clkreq_function = {radio["clkreq"][1]}, '
++                        f'.sol = {{ {radio["sol"][0]}, {radio["sol"][1]} }}, .sw_ctrl_function = {radio["sw_ctrl_function"]},\n\t\t\t'
++                        f'.pdc = {{ {", ".join(c_string(text) for text in radio["pdc"])} }}, .pdc_count = {len(radio["pdc"])}')
++                if radio.get('firmware'):
++                    # ... and the image it is booted with, with what it is checked against
++                    more += f', .firmware = {c_string(radio["firmware"])}, .firmware_fnv = {radio["firmware_fnv"]:#x}'
++                for key in ('phy_ucode', 'aux_ucode', 'trace_config'):
++                    # ... and what the firmware is told of before its driver comes (NULL: not said)
++                    more += f', .{key} = ' + (c_string(radio[key]) if radio.get(key) else 'NULL')
+             out.append(f'\t\t.wifi = {{ .radio_model = {radio["radio_model"]}, .early_pool_mb = {radio.get("early_pool_mb", 0)}, '
+                        f'.dsp_memory = {radio.get("dsp_memory", 0):#010x}, .dsp_memory_size = {radio.get("dsp_memory_size", 0):#010x},\n\t\t\t'
+                        f'.pin = {{ {", ".join(str(pin) for pin in radio.get("pins", [-1, -1, -1]))} }}, '
+                        f'.supply = {{ {supplies} }},\n\t\t\t'
+                        + ''.join(f'.{key} = {radio[key]:#010x},\n\t\t\t' for key in ('radio_addresses', 'msi_register') if key in radio) +
+-                       f'.board_data = {c_string(radio.get("board_data", "board.bin"))}, .regdb = {c_string(radio.get("regdb", "regdb.bin"))} }},')
++                       f'.board_data = {c_string(radio.get("board_data", "board.bin"))}, .regdb = {c_string(radio.get("regdb", "regdb.bin"))}'
++                       + (', ' + more if more else '') + ' },')
+         cameras = board.get('camera')
+         if cameras:
+             names = [sensor['name'] for sensor in cameras['sensors']]
+diff --git a/drivers/bluetooth/bt_uart.c b/drivers/bluetooth/bt_uart.c
+--- a/drivers/bluetooth/bt_uart.c
++++ b/drivers/bluetooth/bt_uart.c
+@@ -980,6 +980,36 @@ firmware(void)
+ 	return transmit(reset, sizeof(reset), TX_PATIENCE_US) && wait_event(false);
+ }
+ 
++/*
++ * One chip, two drivers.  The controller may be a radio's other half -- the OnePlus 13's WCN7850: the six supplies of wifi { }
++ * are the Bluetooth's too, and drivers/net/pcie.c votes them for the radio --, and whoever comes first votes for them.  RPMh keeps
++ * one vote of each: the other driver's taking its own off turns the rail off under the first.  (2026-11-25: the Bluetooth's
++ * failing start powered "itself" down while the radio's firmware ran, and that firmware answered nothing more.)  So each asks the
++ * other before it unvotes: a driver that holds the chip tells here how it is asked, and while it says the supplies are held they
++ * are not unvoted -- they are that driver's to put back --; and darwin_bt_uart_holds_chip() is this driver's own answer, for the
++ * other's asking.
++ */
++static bool (*chip_held_by)(void);
++
++/* Whether this driver holds the chip's supplies: a vote of its for any of them may be in force */
++bool
++darwin_bt_uart_holds_chip(void)
++{
++	for (unsigned i = 0; i < W->supply_count; i++) {
++		if (rail[i] != 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* The chip's other holder tells here how it is asked whether it holds the supplies */
++void
++darwin_bt_uart_chip_held_by(bool (*held)(void))
++{
++	chip_held_by = held;
++}
++
+ /* Shared rollback: locks and sleeping are bypassed only at loader return. */
+ static void
+ bt_cleanup(void)
+@@ -1022,10 +1052,22 @@ bt_cleanup(void)
+ 		darwin_say("bt-uart: dropping GCC votes %#x\n", gcc_votes.entry[0].bit);
+ 		(void)darwin_cc_undo(&gcc_votes);
+ 	}
+-	if (rf_added) {
++	bool held = chip_held_by != NULL && chip_held_by();     /* (the chip's other holder holds the supplies: not this driver's to unvote) */
++
++	if (rf_added && !held) {
+ 		darwin_say("bt-uart: RF clock vote off\n");
+ 		rf_added = !rf_clock_vote(false);
+ 	}
++	rf_added = false;
++	if (held) {
++		if (darwin_bt_uart_holds_chip()) {
++			darwin_say("bt-uart: the supplies stay voted: the chip's other holder puts them back\n");
++		}
++		for (unsigned i = W->supply_count; i-- > 0;) {
++			rail[i] = 0;
++		}
++		return;
++	}
+ 	for (unsigned i = W->supply_count; i-- > 0;) {
+ 		if (rail[i] != 0) {
+ 			const char *problem = darwin_soc_regulator_off(&rail[i], returning);
+@@ -1148,8 +1190,11 @@ darwin_bt_uart_quiesce(void)
+ static bool
+ controller_again(unsigned attempt)
+ {
+-	if (attempt == 1) {
+-		darwin_say("bt-uart: retry %u: BT_EN low for %u ms, the supplies left on\n", attempt, RESET_LOW_MS);
++	bool held = chip_held_by != NULL && chip_held_by();
++
++	if (attempt == 1 || held) {
++		darwin_say("bt-uart: retry %u: BT_EN low for %u ms, the supplies left on%s\n", attempt, RESET_LOW_MS,
++		    held ? " (the chip's other holder holds them)" : "");
+ 		enable_changed = true;
+ 		if (!pmic_write(0x44, 0)) {
+ 			return false;
+diff --git a/workbench/drivers_kconfig_test.c b/workbench/drivers_kconfig_test.c
+--- a/workbench/drivers_kconfig_test.c
++++ b/workbench/drivers_kconfig_test.c
+@@ -15,7 +15,7 @@ extern char log_text[];
+ static char started[1024];
+ #define STARTS(name) void name(void); void name(void) { strcat(started, #name " "); }
+ STARTS(darwin_bt_uart_init)
+-STARTS(darwin_bt_wcn6750_init) STARTS(darwin_hid_init)
++STARTS(darwin_bt_wcn6750_init) STARTS(darwin_pcie_init) STARTS(darwin_hid_init)
+ STARTS(darwin_scmi_perf_init)
+ STARTS(darwin_input_init) STARTS(darwin_cpufreq_init) STARTS(darwin_virtio_input_init) STARTS(darwin_fts_init) STARTS(darwin_synaptics_init)
+ STARTS(darwin_ft5x06_init) STARTS(darwin_touch_spi_init)
+@@ -24,9 +24,9 @@ STARTS(darwin_ufs_init) STARTS(darwin_net_init) STARTS(darwin_display_scan_init)
+ STARTS(darwin_thermal_init) STARTS(darwin_wifi_init) STARTS(darwin_adsp_init) STARTS(darwin_mpss_init) STARTS(darwin_audio_init)
+ STARTS(darwin_virtio_sound_init) STARTS(darwin_speaker_init) STARTS(darwin_haptic_init) STARTS(darwin_imu_init) STARTS(darwin_torch_init)
+ STARTS(darwin_camera_init) STARTS(darwin_virtio_blk_init) STARTS(darwin_sparse_init) STARTS(darwin_apfs_check_init)
+-STARTS(darwin_adreno_stop) STARTS(darwin_wifi_stop) STARTS(darwin_adsp_stop) STARTS(darwin_mpss_stop)
++STARTS(darwin_adreno_stop) STARTS(darwin_pcie_stop) STARTS(darwin_wifi_stop) STARTS(darwin_adsp_stop) STARTS(darwin_mpss_stop)
+ /* (how a run ends is workbench/drivers_list_test.c's) */
+-STARTS(darwin_bt_uart_quiesce) STARTS(darwin_ufs_quiesce) STARTS(darwin_adreno_quiesce) STARTS(darwin_wifi_quiesce)
++STARTS(darwin_pcie_quiesce) STARTS(darwin_bt_uart_quiesce) STARTS(darwin_ufs_quiesce) STARTS(darwin_adreno_quiesce) STARTS(darwin_wifi_quiesce)
+ STARTS(darwin_bt_wcn6750_quiesce) STARTS(darwin_adsp_quiesce) STARTS(darwin_mpss_quiesce) STARTS(darwin_ddr_quiesce)
+ STARTS(darwin_haptic_quiesce) STARTS(darwin_imu_quiesce) STARTS(darwin_goodix_quiesce) STARTS(darwin_fts_quiesce)
+ STARTS(darwin_synaptics_quiesce) STARTS(darwin_ft5x06_quiesce) STARTS(darwin_touch_spi_quiesce) STARTS(darwin_torch_quiesce)
+diff --git a/workbench/drivers_list_test.c b/workbench/drivers_list_test.c
+--- a/workbench/drivers_list_test.c
++++ b/workbench/drivers_list_test.c
+@@ -17,7 +17,7 @@ extern char log_text[];
+ static char started[1024];
+ #define STARTS(name) void name(void); void name(void) { strcat(started, #name " "); }
+ STARTS(darwin_bt_uart_init)
+-STARTS(darwin_bt_wcn6750_init) STARTS(darwin_hid_init)
++STARTS(darwin_bt_wcn6750_init) STARTS(darwin_pcie_init) STARTS(darwin_hid_init)
+ STARTS(darwin_scmi_perf_init)
+ STARTS(darwin_input_init) STARTS(darwin_cpufreq_init) STARTS(darwin_virtio_input_init) STARTS(darwin_fts_init) STARTS(darwin_synaptics_init)
+ STARTS(darwin_ft5x06_init) STARTS(darwin_touch_spi_init)
+@@ -26,14 +26,14 @@ STARTS(darwin_ufs_init) STARTS(darwin_net_init) STARTS(darwin_display_scan_init)
+ STARTS(darwin_thermal_init) STARTS(darwin_wifi_init) STARTS(darwin_adsp_init) STARTS(darwin_mpss_init) STARTS(darwin_audio_init)
+ STARTS(darwin_virtio_sound_init) STARTS(darwin_speaker_init) STARTS(darwin_haptic_init) STARTS(darwin_imu_init) STARTS(darwin_torch_init)
+ STARTS(darwin_camera_init) STARTS(darwin_virtio_blk_init) STARTS(darwin_sparse_init) STARTS(darwin_apfs_check_init)
+-STARTS(darwin_adreno_stop) STARTS(darwin_wifi_stop) STARTS(darwin_adsp_stop) STARTS(darwin_mpss_stop)
++STARTS(darwin_adreno_stop) STARTS(darwin_pcie_stop) STARTS(darwin_wifi_stop) STARTS(darwin_adsp_stop) STARTS(darwin_mpss_stop)
+ 
+ /* the endings: each writes its name down, and the one a scenario names panics, which in the kernel is loader_return() once more */
+ static const char *panics_in;
+ static void panic_in_the_middle(void);
+ #define ENDS(name) void darwin_##name##_quiesce(void); void darwin_##name##_quiesce(void) { \
+ 	strcat(started, #name " "); if (panics_in != NULL && strcmp(panics_in, #name) == 0) { panic_in_the_middle(); } }
+-ENDS(bt_uart) ENDS(ufs) ENDS(adreno) ENDS(wifi) ENDS(bt_wcn6750) ENDS(adsp) ENDS(mpss) ENDS(ddr) ENDS(haptic) ENDS(imu)
++ENDS(pcie) ENDS(bt_uart) ENDS(ufs) ENDS(adreno) ENDS(wifi) ENDS(bt_wcn6750) ENDS(adsp) ENDS(mpss) ENDS(ddr) ENDS(haptic) ENDS(imu)
+ ENDS(goodix) ENDS(fts) ENDS(synaptics) ENDS(ft5x06) ENDS(touch_spi) ENDS(torch) ENDS(backlight) ENDS(display) ENDS(thermal)
+ ENDS(scmi_perf) ENDS(camera) ENDS(mic) ENDS(virtio_net) ENDS(virtio_input) ENDS(virtio_sound) ENDS(virtio_blk)
+ 
+@@ -80,7 +80,7 @@ all_once(const char *touch)
+ 		"darwin_buttons_init ", "darwin_rtc_init ", "darwin_battery_init ", "darwin_ufs_init ", "darwin_net_init ", "darwin_display_scan_init ", "darwin_adreno_init ",
+ 		"darwin_backlight_init ", "darwin_thermal_init ", "darwin_wifi_init ", "darwin_adsp_init ", "darwin_mpss_init ", "darwin_audio_init ",
+ 		"darwin_virtio_sound_init ", "darwin_speaker_init ", "darwin_haptic_init ", "darwin_imu_init ", "darwin_torch_init ", "darwin_camera_init ",
+-		"darwin_virtio_blk_init ", "darwin_sparse_init ", "darwin_apfs_check_init ", "darwin_bt_wcn6750_init ", "darwin_hid_init ",
++		"darwin_virtio_blk_init ", "darwin_sparse_init ", "darwin_apfs_check_init ", "darwin_bt_wcn6750_init ", "darwin_pcie_init ", "darwin_hid_init ",
+ 	};
+ 
+ 	for (unsigned i = 0; i < sizeof(every) / sizeof(every[0]); i++) {
+@@ -224,11 +224,11 @@ static void
+ stopped_in_order(void)
+ {
+ 	darwin_drivers_stop();
+-	CHECK(strcmp(started, "darwin_adreno_stop darwin_wifi_stop darwin_adsp_stop darwin_mpss_stop ") == 0, "%s", started);
++	CHECK(strcmp(started, "darwin_adreno_stop darwin_pcie_stop darwin_wifi_stop darwin_adsp_stop darwin_mpss_stop ") == 0, "%s", started);
+ }
+ 
+ static const char all_endings[] =
+-    "bt_uart ufs adreno wifi bt_wcn6750 adsp mpss ddr haptic imu goodix fts synaptics ft5x06 touch_spi torch "
++    "pcie bt_uart ufs adreno wifi bt_wcn6750 adsp mpss ddr haptic imu goodix fts synaptics ft5x06 touch_spi torch "
+     "backlight display thermal scmi_perf camera mic virtio_net virtio_input virtio_sound virtio_blk ";
+ 
+ static void

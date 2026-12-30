@@ -21,12 +21,18 @@ inside() { docker exec -u "$(id -u):$(id -g)" -e JOBS -e IPSW -e IOS -e IMAGE -e
 case "${1:-kernel}" in
 kernel)
 	inside '[ -f build/hakios-xnu-kernel/Makefile ] || kernel/apply.sh'
-	# the tree's order (its Documentation/building.md): XNU assembled and patched, its dependencies, the kernel.  The radio's
-	# driver (kernel/lx, Linux's ath12k) is not linked yet on this phone: docker/lx-until.sh fetches its sources and makes its
-	# object, and the kernel is built again after it -- the Wi-Fi's own step, when it comes
-	inside 'cd build/hakios-xnu-kernel && kernel/build.sh -j${JOBS:-$(nproc)}'
+	# the tree's order (its Documentation/building.md): XNU assembled and patched, its dependencies, the kernel --, then the
+	# radio's driver (tools/mk-wifi-driver.sh: Linux's ath12k on kernel/lx, an object that needs the linker the kernel's build
+	# makes), and the kernel again, which links the object when it is there
+	inside 'cd build/hakios-xnu-kernel && kernel/build.sh -j${JOBS:-$(nproc)} && /repo/tools/mk-wifi-driver.sh && kernel/build.sh -j${JOBS:-$(nproc)}'
 	K=build/xnu-12377-darwin/BUILD/obj/mach.development.bcm2837
 	[ -s "$REPO/$K" ] && ls -la "$REPO/$K" && sha256sum "$REPO/$K" | cut -c1-16
+	;;
+radio)
+	# the radio's driver: Linux's ath12k (wifi/ath12k/src, unmodified) on the kernel's layer for Linux drivers (the tree's
+	# kernel/lx and wifi/ath12k/lx12), tied into one object the kernel links (BUILDING.md, section 3).  The kernel is to be
+	# built once before it (its linker); docker/build.sh kernel builds both in their order
+	inside '[ -f build/hakios-xnu-kernel/Makefile ] || kernel/apply.sh; tools/mk-wifi-driver.sh'
 	;;
 loader)
 	inside 'cd build/hakios-xnu-kernel && arch/arm64/boot/build.sh && ls -la arch/arm64/boot/loader.efi'

@@ -10,7 +10,7 @@
 	// A feature is listed once its driver has been seen to work on this board
 	// (Documentation/porting.md goes through them in the order to try); each is started only with its
 	// boot argument, most with a level that only looks.
-	features = "touch-synaptics", "display-scan", "buttons-pmic", "bluetooth-wcn-uart";
+	features = "touch-synaptics", "display-scan", "buttons-pmic", "bluetooth-wcn-uart", "wifi-wcn7850";
 
 	// The panel: qcom,mdss_dsi_panel_AA569_P_3_A0019_dsc_cmd ("AA569 P 3 A0019 dsc cmd mode panel")
 	backlight {
@@ -83,6 +83,40 @@
 		                              // last piece (cresp 0x06): it takes the first 9477, 39 segments whole (the sixth patch)
 	};
 
+	wifi {
+		radio-model = <1>;           // on PCIe
+		early-pool-mb = <80>;        // the Linux driver's object wants its memory in one piece, before user space
+		pins = <16 3 18>;            // from the tree: the radio's enable (wlan-en-gpio), Bluetooth's reset and its sw-ctrl
+		                                // (qcom,sw-ctrl-gpio, the pinctrl state sw_ctrl)
+		supplies = "ldof3", "ldof2", "smpd4", "smpf5", "smpg3", "smpi7"; // the rails, in the order they are voted for:
+		                                // vdd-wlan-io (1.8 V), vdd-wlan-io12 (1.2 V), vdd-wlan-aon, vdd-wlan-dig,
+		                                // vdd-wlan-rfa1, vdd-wlan-rfa2
+		supply-mv = <1800 1200 876 876 1860 1312>;
+		endpoint = <0x110e17cb>;     // the device 0x110e (supported-ids), the vendor 0x17cb
+		perst = <102>;               // the PCIe node's perst-gpio (pcie0_perst_default)
+		clkreq = <103 1>;            // qcom,pcie-clkreq-pin, and its function (pcie0_clk_req_n)
+		wake = <104>;                // the PCIe node's wake-gpio (pcie0_wake_default)
+		sol = <202 203>;             // wlan-host-sol-gpio, wlan-dev-sol-gpio
+		sw-ctrl-cx = <19>;           // qcom,wlan-sw-ctrl-gpio (the pinctrl state sw_ctrl_wl_cx)
+		sw-ctrl-function = <1>;      // wcn_sw_ctrl, wcn_sw
+		pdc = "{class: wlan_pdc, ss: rf, res: s5f.m, enable: 1}",
+		      "{class: wlan_pdc, ss: rf, res: s5f.v, enable: 1}",
+		      "{class: wlan_pdc, ss: rf, res: s5f.v, upval: 876}",
+		      "{class: wlan_pdc, ss: rf, res: s5f.v, dwnval: 876}";
+		firmware = "amss20.bin";     // booted from this kernel over MHI (drivers/net/pcie.c, pcie_step=11): the radio's image, as the small image's
+		                                // fw/ has it (fw-wifi/peach_v2/, by tools/mkroot.sh), its secondary boot loader in front
+		firmware-fnv = <0x23266c0280baa80f>; // ... and the FNV-1a of 64 bits of its 6840384 bytes: what is found is checked against it
+		board-data = "bdwlan.elf"; // what its driver gives the firmware as the board's data (its "BDF"): the phone's own, by tools/mkroot.sh
+		regdb = "regdb.bin";       // ... and its regulatory database
+		phy-ucode = "phy_ucode20.elf";       // what the firmware is told of before its driver comes (pcie_wlfw.inc,
+		aux-ucode = "aux_ucode20.elf";       // pcie_step=14): its two microcodes, by their address in the radio's pool, and its
+		trace-config = "qdss_trace_config_v2.cfg"; // trace configuration.  None of them said: not told of
+		// The files above are the WCN7850's second revision's (the stock's qca_cld3_peach_v2 drives it).  The first revision's (the
+		// stock's qca_cld3_peach: amss.bin, the ODM's bdwlang.elf, phy_ucode.elf, aux_ucode.elf, qdss_trace_config_v1.cfg, of
+		// fw-wifi/peach/) are drivers/net/pcie.c's own list: the kernel tells the radio's revision by its second aperture before anything
+		// is downloaded, or is told by boot-arg wifi_rev=10 (2026-11-27).
+	};
+
 	// The loader under this phone's UEFI, which tells boards apart by the framebuffer the firmware reports.
 	loader {
 		fb-base = <0xfc800000>;      // what it printed on this phone: "display 1440 x 3168 at fc800000"
@@ -104,13 +138,18 @@
 		fastboot-product = "sun";    // what `fastboot getvar product` answers in its bootloader
 		cpus = <8>;
 		bootargs = "backlight=2", "launchd_unsecure_cache=1", "touchscreen=1", "synaptics_v1=1", "buttons=1", "bt=2",
-			"bt_retry=2", "bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
+			"bt_retry=2", "pcie_step=15", "wifi_lx=2", "wifi_station=1", "bootcpu=7";    // the panel's brightness is the kernel's (DCS); the touch screen is watched; the keys are
 		                 // (touchscreen=1); the touch controller speaks TouchComm version 1 as the
 		                 // S3910 frames it (the third patch of kernel/series); the keys are read and
 		                 // posted (buttons=1); Bluetooth's controller is powered, identified, given its
 		                 // firmware and handed to Darwin (bt=2), and started again twice when it says
 		                 // nothing at its first power-up (bt_retry=2: a property of that power-up on
-		                 // this chip, one boot in three); iOS's launchd takes
+		                 // this chip, one boot in three); the radio on the first PCIe controller is
+		                 // brought up from nothing through all its steps (pcie_step=15: the link,
+		                 // its firmware over MHI, the exchange before its driver, the driver itself),
+		                 // its driver writes the chip's registers for real (wifi_lx=2), and the
+		                 // station the driver offers the kernel joins the network of the small
+		                 // image's fw/network as the kernel starts (wifi_station=1); iOS's launchd takes
 		                 // its jobs from the cache the system image carries without the .sig and AMFI
 		                 // (its boot task launchd_cache_loader: without the argument it aborts, "Unable
 		                 // to find AMFI", and launchd panics); and the kernel starts on the last prime

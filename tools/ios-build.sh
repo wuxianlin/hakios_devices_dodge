@@ -11,7 +11,8 @@
 #                  (HAKIOS_IOS=DIR docker/run.sh mounts it as build/ios27)
 #   IOS=DIR        where it is unpacked and what is made of it (default: build/iosNN, NN the IPSW's major version -- build/ios27
 #                  for 27.2 --: the tree's mkjobs.py reads the Darwin version from the name of that directory)
-#   FW="fw-bt ..."     the fw-*/ directories whose files go into the small image's /fw (default fw-bt: Bluetooth's)
+#   FW="fw-bt ..."     the fw-*/ directories whose files go into the small image's /fw (default fw-bt fw-wifi/peach_v2:
+#                  Bluetooth's and the WCN7850's)
 #   IMAGE=ram|flash   the system image: ram (the default) is the chosen files of the IPSW, what ./bench sends into the phone's
 #                  memory once and the kernel mounts as its root file system (/dev/md0: mkimage26.py --prune, 4.2 GB);
 #                  flash is the system volume as it is, for a phone that keeps it on its own storage (mkimage26.py
@@ -108,15 +109,21 @@ PY
 		# the phone's firmware as the small image's /fw, where the drivers of this branch look for it: every file of the fw-*/
 		# directories whose drivers are on (FW, space separated), laid flat -- darwin/userland/root26-darwin.sh copies
 		# firmware/BOARD/fw/ of the tree into the image.  fw-bt: the Bluetooth controller's (bluetooth { } of board.dts
-		# names the files); the others when their drivers come
-		for dir in ${FW:-fw-bt}; do
+		# names the files); fw-wifi/peach_v2: the WCN7850's, the second revision's (wifi { }: its image booted over MHI, its
+		# board data, its regulatory database, its microcodes); the others when their drivers come
+		for dir in ${FW:-fw-bt fw-wifi/peach_v2}; do
 			[ -d "$REPO/$dir" ] || { echo "ios-build.sh: no $REPO/$dir" >&2; exit 1; }
 		done
 		mkdir -p "$TREE/firmware/$BOARD/fw"
-		for dir in ${FW:-fw-bt}; do
+		for dir in ${FW:-fw-bt fw-wifi/peach_v2}; do
 			cp "$REPO/$dir"/* "$TREE/firmware/$BOARD/fw/"
 		done
-		echo "== the phone's firmware for the small image: $(find "$TREE/firmware/$BOARD/fw" -type f | wc -l) files, from ${FW:-fw-bt}"
+		# the network the radio joins as the kernel starts (wifi { }, drivers/net/wifi.c: the name and the passphrase): this
+		# clone's fw-wifi/network, never committed (.gitignore), never printed; root26-darwin.sh makes it /fw/network
+		if [ -f "$REPO/fw-wifi/network" ]; then
+			install -m 0600 "$REPO/fw-wifi/network" "$TREE/firmware/$BOARD/fw/network"
+		fi
+		echo "== the phone's firmware for the small image: $(find "$TREE/firmware/$BOARD/fw" -type f | wc -l) files, from ${FW:-fw-bt fw-wifi/peach_v2}$([ -f "$TREE/firmware/$BOARD/fw/network" ] && echo ', and the network')"
 		;;
 	small)
 		echo "== the small image"

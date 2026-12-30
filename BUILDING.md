@@ -52,7 +52,12 @@ kernel/apply.sh                 # upstream hakios-xnu-kernel at kernel/BASE into
 docker/build.sh kernel          # kernel/build.sh there, in the container: XNU assembled and patched, its dependencies, the kernel
 ```
 
-The kernel comes out at `build/xnu-12377-darwin/BUILD/obj/mach.development.bcm2837`.  `kernel/BASE` is the upstream commit
+The kernel comes out at `build/xnu-12377-darwin/BUILD/obj/mach.development.bcm2837`.  Built in that order: the kernel, the radio's
+driver (`tools/mk-wifi-driver.sh`: Linux's ath12k of `wifi/ath12k/src`, unmodified, with the pieces of the kernel's layer for
+Linux drivers that are ath12k's (`wifi/ath12k/lx12`) over the tree's `kernel/lx`, compiled in the container as FreeBSD kernel code
+for an Apple arm64 kernel and tied into one object, `$XNUDEPS/build/ath12k/out/ath12k.o` -- it needs the linker the kernel's build
+makes, and FreeBSD's sources, fetched once and kept), and the kernel again, which links the object when it is there: the log says
+"with the Wi-Fi driver".  `docker/build.sh radio` makes the object alone.  `kernel/BASE` is the upstream commit
 the patches were made on; when the patches are made anew on a newer one, it is changed with them.  The tree is made with
 this repository's `board.dts` and `soc.dtsi` as `arch/arm64/boot/dts/dodge/`, where the kernel's build reads a board; its
 own checks of them are `tools/boards.py check` and `tools/boards.py doctor dodge` in the tree, and `make check` runs
@@ -131,6 +136,14 @@ docker/build.sh image            # every step; `docker/build.sh image small syst
 The small image carries the phone's firmware as `/fw` (`docker/build.sh image fw small` once the firmware is there: `fw-bt/`
 by default, `FW=` names the directories), which the Bluetooth driver reads its controller's patch and configuration from.
 
+The small image carries the phone's firmware as `/fw` (`docker/build.sh image fw small` once the firmware is there: `fw-bt/`
+and `fw-wifi/peach_v2/` by default, `FW=` names the directories) -- the Bluetooth driver reads its controller's patch and
+configuration from it, and the radio's bring-up its firmware, board data, regulatory database and microcodes --, and, where this
+clone has `fw-wifi/network` (never committed: `.gitignore`), the network's name and passphrase as `/fw/network`, which the radio
+joins as the kernel starts.  It also carries configd's preference by which iOS gives the Wi-Fi's `en0` a network service, which
+the small image's template of `/private/var` puts in before configd starts (without it the network is joined and no address
+ever comes).
+
 Under `IOS` (`build/ios27`; some 35 GB of an unpacked IPSW and what is made of it): `dyld-strip/`, the dyld shared cache
 through `pacstrip` -- arm64e code made runnable on cores without pointer authentication --, with corecrypto's FIPS value put
 right (`darwin/tools/fips26.py`: the iPhone's pair of 27.2, read off this phone's first boot); `obj/`, the libraries the
@@ -191,6 +204,10 @@ output as Android has it ... MODE_CTL 0x1`, `nothing from the controller at its 
 `retry 1: BT_EN low for 150 ms, the supplies left on`, `answered`, `product id 0x210c19 ... ROM version 0x6d58`,
 `/fw/hmtbtfw20.tlv taken`, `/fw/hmtnv20.bin taken`, `identification complete; the firmware taken`, and the user space's `darwin:
 BlueTool: "boot": the kernel's controller is Darwin's: done (kern.darwin.bt_state 2)`, `bt: com.apple.uart.sk.bluetooth connected
-by bluetoothd` (the driver's lines are in the log's "kept lines" part: `keep_words=bt-uart,bt:` in `BENCH_CMDLINE` has them all).  `launchd_unsecure_cache=1` (in `boot { }` of `board.dts`) is
+by bluetoothd` (the driver's lines are in the log's "kept lines" part: `keep_words=bt-uart,bt:` in `BENCH_CMDLINE` has them
+all); and Wi-Fi, `pcie: 7: THE LINK IS UP (the link training's state 17)`, `pcie: 11: mhi: the boot is over: the firmware runs
+(EE 2, state 0x2)`, `pcie: 14: wlfw: THE FIRMWARE IS READY`, `ath12k: Wi-Fi 7 Hardware name: Peach v2 PCIe 17cb:110e`, `lx: the radio
+is the link behind en0`, `lx: THE NETWORK IS JOINED: frames can pass`, `wifi: THE NETWORK OF THE FILE IS JOINED`, `net_test: en0:
+inet 192.168.1.107 netmask 255.255.255.0` (`keep_words=pcie,lx:,wifi,ath12k,sta:,net:`).  `launchd_unsecure_cache=1` (in `boot { }` of `board.dts`) is
 what lets launchd take the jobs of the system image without Apple's signature and AMFI: without it its boot task
 `launchd_cache_loader` aborts ("Unable to find AMFI") and launchd panics.
